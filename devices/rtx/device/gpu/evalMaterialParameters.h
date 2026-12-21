@@ -48,8 +48,10 @@ VISRTX_DEVICE float adjustedMaterialOpacity(
   if (mode == AlphaMode::OPAQUE)
     return 1.f;
   else {
+    // A sampler transform can take alpha out of [0, 1]. Shadow rays multiply by
+    // 1 - opacity: above 1 the light behind the surface would turn negative.
     if (mode == AlphaMode::BLEND)
-      return opacityIn;
+      return glm::clamp(opacityIn, 0.f, 1.f);
     else
       return opacityIn < cutoff ? 0.f : 1.f;
   }
