@@ -31,31 +31,27 @@
 
 #pragma once
 
-// helium
-#include "helium/utility/TimeStamp.h"
-// std
-#include <vector>
+#include "array/Array2D.h"
+#include "camera/Camera.h"
 
 namespace visrtx {
 
-struct UploadableArray;
-
-struct DeferredArrayUploadBuffer
+// Camera whose primary rays are supplied per pixel by the application.
+struct RayBuffer : public Camera
 {
-  DeferredArrayUploadBuffer();
-  ~DeferredArrayUploadBuffer();
-
-  void addArray(UploadableArray *arr);
-
-  void flush();
-  helium::TimeStamp lastUpload() const;
-
-  void clear();
-  bool empty() const;
+  RayBuffer(DeviceGlobalState *d);
+  void commitParameters() override;
+  void finalize() override;
+  void populateFrameData(CameraGPUData &fd, uvec2 frameSize) const override;
 
  private:
-  std::vector<UploadableArray *> m_arraysToUpload;
-  helium::TimeStamp m_lastUpload{0};
+  helium::ChangeObserverPtr<Array2D> m_org;
+  helium::ChangeObserverPtr<Array2D> m_dir;
+  helium::ChangeObserverPtr<Array2D> m_tmin;
+  helium::ChangeObserverPtr<Array2D> m_tmax;
+
+  RayBufferCameraGPUData m_gpuData{};
+  mutable uvec2 m_lastWarnedFrameSize{0u};
 };
 
 } // namespace visrtx

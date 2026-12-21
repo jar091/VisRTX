@@ -61,10 +61,16 @@ VISRTX_CALLABLE void __direct_callable__init(MatteShadingState *shadingState,
 // physicallyBased material. f*cos/pdf collapses to the albedo; the pdf is the
 // one evaluatePdf reports, so the MIS weights of NEE and of this ray sum to 1.
 VISRTX_CALLABLE NextRay __direct_callable__nextRay(
-    const MatteShadingState *shadingState, const Ray *, RandState *rs)
+    const MatteShadingState *shadingState,
+    const Ray *,
+    RandState *rs,
+    const NextRayQmc *qmc)
 {
   const vec3 N = shadingState->normal;
-  const vec3 wi = sampleHemisphere(*rs, N);
+  int qmcCursor = 0;
+  const float u = nextRayUniform(rs, qmc, qmcCursor);
+  const float v = nextRayUniform(rs, qmc, qmcCursor);
+  const vec3 wi = sampleHemisphere(u, v, N);
   const float NdotL = dot(N, wi);
   if (!(NdotL > 0.0f))
     return NextRay{N, vec3(0.0f), 0.0f};

@@ -71,8 +71,14 @@ bool Group::getProperty(const std::string_view &name,
   if (name == "bounds" && type == ANARI_FLOAT32_BOX3) {
     if (flags & ANARI_WAIT) {
       deviceState()->commitBuffer.flush();
-      rebuildSurfaceBVHs();
-      rebuildVolumeBVH();
+      // Not short-circuited: a surface failure leaves the volume BVH current.
+      const bool surfacesBuilt = rebuildSurfaceBVHs();
+      const bool volumesBuilt = rebuildVolumeBVH();
+      if (!surfacesBuilt || !volumesBuilt)
+        return false;
+    } else if (preparationFailed()) {
+      // No step ran to report a result, so ask.
+      return false;
     }
     auto bounds = m_triangleBounds;
     bounds.extend(m_curveBounds);
@@ -169,6 +175,11 @@ bool Group::containsUserGeometry() const
   return !m_surfacesUser.empty();
 }
 
+const std::vector<Volume *> &Group::volumes() const
+{
+  return m_volumes;
+}
+
 bool Group::containsVolumes() const
 {
   return m_volumes.size() > 0;
@@ -205,13 +216,40 @@ const std::vector<Surface *> &Group::surfacesUser() const
   return m_surfacesUser;
 }
 
-void Group::rebuildSurfaceBVHs()
+bool Group::preparationFailed() const
 {
-  const auto &state = *deviceState();
-  if (state.objectUpdates.lastSurfaceBLASChange
-      < m_objectUpdates.lastSurfaceBVHBuilt)
-    return;
+  return m_surfaceBuildFailed || m_volumeBuildFailed
+      || geometryPreparationFailed();
+}
 
+bool Group::geometryPreparationFailed() const
+{
+  if (!m_surfaceData)
+    return false;
+  auto surfaces = make_Span(
+      (Surface **)m_surfaceData->handlesBegin(), m_surfaceData->totalSize());
+  for (auto *s : surfaces) {
+    if (s && s->isVisible() && s->geometry()
+        && s->geometry()->preparationFailed())
+      return true;
+  }
+  return false;
+}
+
+bool Group::rebuildSurfaceBVHs()
+{
+  const bool collected = deviceState()->preparation.collect();
+  if (geometryPreparationFailed())
+    return false;
+  // Nothing to rebuild, or a refused collection (reentered from one): the
+  // BVHs stay as the last attempt left them.
+  const auto &state = *deviceState();
+  if (!collected
+      || state.objectUpdates.lastSurfaceBLASChange
+          < m_objectUpdates.lastSurfaceBVHBuilt)
+    return !m_surfaceBuildFailed;
+
+  m_surfaceBuildFailed = false;
   partitionValidGeometriesByType();
 
   m_triangleBounds = box3();
@@ -221,54 +259,64 @@ void Group::rebuildSurfaceBVHs()
   m_traversableCurve = {};
   m_traversableUser = {};
 
-  if (!m_surfacesTriangle.empty()) {
-    reportMessage(ANARI_SEVERITY_DEBUG, "visrtx::Group building triangle BVH");
-    buildOptixBVH(createOBI(m_surfacesTriangle),
-        m_bvhTriangle,
-        m_traversableTriangle,
-        m_triangleBounds,
-        this);
-  } else {
-    reportMessage(
-        ANARI_SEVERITY_DEBUG, "visrtx::Group skipping triangle BVH build");
-  }
+  // populateBuildInput can upload authored indices. The BVH builder imports
+  // those default-stream producers before submitting the build. Every
+  // partition's input is created before the first build.
+  struct Partition
+  {
+    const char *name;
+    std::vector<OptixBuildInput> input;
+    DeviceBuffer &bvh;
+    OptixTraversableHandle &traversable;
+    box3 &bounds;
+  };
+  Partition partitions[] = {
+      {"triangle",
+          createOBI(m_surfacesTriangle),
+          m_bvhTriangle,
+          m_traversableTriangle,
+          m_triangleBounds},
+      {"curve",
+          createOBI(m_surfacesCurve),
+          m_bvhCurve,
+          m_traversableCurve,
+          m_curveBounds},
+      {"user",
+          createOBI(m_surfacesUser),
+          m_bvhUser,
+          m_traversableUser,
+          m_userBounds},
+  };
 
-  if (!m_surfacesCurve.empty()) {
-    reportMessage(ANARI_SEVERITY_DEBUG, "visrtx::Group building curve BVH");
-    buildOptixBVH(createOBI(m_surfacesCurve),
-        m_bvhCurve,
-        m_traversableCurve,
-        m_curveBounds,
-        this);
-  } else {
+  for (auto &p : partitions) {
+    if (p.input.empty()) {
+      reportMessage(
+          ANARI_SEVERITY_DEBUG, "visrtx::Group skipping %s BVH build", p.name);
+      continue;
+    }
     reportMessage(
-        ANARI_SEVERITY_DEBUG, "visrtx::Group skipping curve BVH build");
-  }
-
-  if (!m_surfacesUser.empty()) {
-    reportMessage(ANARI_SEVERITY_DEBUG, "visrtx::Group building user BVH");
-    buildOptixBVH(createOBI(m_surfacesUser),
-        m_bvhUser,
-        m_traversableUser,
-        m_userBounds,
-        this);
-  } else {
-    reportMessage(
-        ANARI_SEVERITY_DEBUG, "visrtx::Group skipping user BVH build");
+        ANARI_SEVERITY_DEBUG, "visrtx::Group building %s BVH", p.name);
+    if (!buildOptixBVH(
+            std::move(p.input), p.bvh, p.traversable, p.bounds, this)) {
+      m_surfaceBuildFailed = true;
+      return false;
+    }
   }
 
   buildSurfaceGPUData();
 
   m_objectUpdates.lastSurfaceBVHBuilt = helium::newTimeStamp();
+  return true;
 }
 
-void Group::rebuildVolumeBVH()
+bool Group::rebuildVolumeBVH()
 {
   const auto &state = *deviceState();
   if (state.objectUpdates.lastVolumeBLASChange
       < m_objectUpdates.lastVolumeBVHBuilt)
-    return;
+    return !m_volumeBuildFailed;
 
+  m_volumeBuildFailed = false;
   partitionValidVolumes();
   if (m_volumes.empty()) {
     m_volumeBounds = box3();
@@ -276,19 +324,23 @@ void Group::rebuildVolumeBVH()
     m_objectUpdates.lastVolumeBVHBuilt = helium::newTimeStamp();
     reportMessage(
         ANARI_SEVERITY_DEBUG, "visrtx::Group skipping volume BVH build");
-    return;
+    return true;
   }
 
   reportMessage(ANARI_SEVERITY_DEBUG, "visrtx::Group building volume BVH");
-  buildOptixBVH(createOBI(m_volumes),
-      m_bvhVolume,
-      m_traversableVolume,
-      m_volumeBounds,
-      this);
+  if (!buildOptixBVH(createOBI(m_volumes),
+          m_bvhVolume,
+          m_traversableVolume,
+          m_volumeBounds,
+          this)) {
+    m_volumeBuildFailed = true;
+    return false;
+  }
 
   buildVolumeGPUData();
 
   m_objectUpdates.lastVolumeBVHBuilt = helium::newTimeStamp();
+  return true;
 }
 
 void Group::rebuildLights()

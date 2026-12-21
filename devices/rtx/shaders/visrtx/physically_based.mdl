@@ -165,48 +165,12 @@ float ResolveFloatInput(FloatInput input)
     return input.value;
 }
 
-float2 ResolveFloat2Input(Float2Input input)
-{
-    if (tex::texture_isvalid(input.texture)) {
-        int textureSpace = input.textureSpace;
-        return tex::lookup_float2(
-            tex: input.texture,
-            coord: float2(state::texture_coordinate(textureSpace).x, state::texture_coordinate(textureSpace).y)
-        );
-    }
-    return input.value;
-}
-
-float3 ResolveFloat3Input(Float3Input input)
-{
-    if (tex::texture_isvalid(input.texture)) {
-        int textureSpace = input.textureSpace;
-        return tex::lookup_float3(
-            tex: input.texture,
-            coord: float2(state::texture_coordinate(textureSpace).x, state::texture_coordinate(textureSpace).y)
-        );
-    }
-    return input.value;
-}
-
-float4 ResolveFloat4Input(Float4Input input)
-{
-    if (tex::texture_isvalid(input.texture)) {
-        int textureSpace = input.textureSpace;
-        return tex::lookup_float4(
-            tex: input.texture,
-            coord: float2(state::texture_coordinate(textureSpace).x, state::texture_coordinate(textureSpace).y)
-        );
-    }
-    return input.value;
-}
-
 float ResolveAlphaInput(AlphaMode alphaMode, float alphaCutoff, float alpha)
 {
     switch (alphaMode) {
         case AlphaMode_Opaque: return 1.0f;
         case AlphaMode_Blend: return alpha;
-        case AlphaMode_Mask: return float(alpha > alphaCutoff);
+        case AlphaMode_Mask: return float(alpha >= alphaCutoff);
     }
 }
 
@@ -215,13 +179,26 @@ float3 ResolveNormalInput(Float3Input normalInput)
     if (!::tex::texture_isvalid(normalInput.texture))
         return normalInput.value;
 
-    return ::base::tangent_space_normal_texture(
-        texture: normalInput.texture,
-        uvw: base::texture_coordinate_info(
-                position: state::texture_coordinate(normalInput.textureSpace),
-                tangent_u: state::texture_tangent_u(normalInput.textureSpace),
-                tangent_v: state::texture_tangent_v(normalInput.textureSpace),
-        ));
+    // Per the ANARI spec the sampler already returns the tangent-space normal
+    // (the lookup applies its outTransform/outOffset), so don't use
+    // base::tangent_space_normal_texture, which would decode it again.
+    int textureSpace = normalInput.textureSpace;
+    float3 ts = ::tex::lookup_float3(
+        tex: normalInput.texture,
+        coord: float2(state::texture_coordinate(textureSpace).x, state::texture_coordinate(textureSpace).y)
+    );
+
+    // Gram-Schmidt to build an orthonormal frame tied to the shading normal.
+    float3 n = state::normal();
+    float3 t = ::math::normalize(state::texture_tangent_u(textureSpace)
+        - ::math::dot(state::texture_tangent_u(textureSpace), n) * n);
+    float3 b = state::texture_tangent_v(textureSpace);
+    b = ::math::normalize(b - ::math::dot(b, n) * n - ::math::dot(b, t) * t);
+
+    float3 mapped = t * ts.x + b * ts.y + n * ts.z;
+    // Fall back to the geometric normal for zero-valued samples or tangents.
+    float len = ::math::length(mapped);
+    return len > 1.0e-6f ? mapped / len : state::geometry_normal();
 }
 
 export material physically_based_material(
@@ -513,7 +490,11 @@ export material physically_based_material(
         weight: resolvedClearcoat,
         normal_reflectivity: 0.04,
         normal: resolvedClearcoatNormal,
-        layer: ::df::microfacet_ggx_vcavities_bsdf(
+        // Smith, to match the CUDA backend's coat lobe (smithG2GGX). This is
+        // a model-parity change, not an accuracy one: measured against CUDA
+        // it improves the unmapped area-light case and slightly worsens the
+        // other three, all within a few percent either way.
+        layer: ::df::microfacet_ggx_smith_bsdf(
             mode: ::df::scatter_reflect,
             roughness_u: resolvedClearcoatRoughness * resolvedClearcoatRoughness,
         ),

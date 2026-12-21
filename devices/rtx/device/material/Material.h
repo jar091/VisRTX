@@ -67,6 +67,16 @@ struct Material : public RegisteredObject<MaterialGPUData>
   // finalize(), where the compile-time emission classification is known.
   void refreshEmissionLightSet();
 
+  // Resolve the alpha mode per ANARI 1.2: an unset "alphaCutoff" means blend,
+  // a cutoff >= 1 means opaque, and anything lower means mask. An explicitly
+  // set "alphaMode" string (ANARI <= 1.1) takes precedence for compatibility.
+  AlphaMode alphaModeFromParams() const;
+
+  // Normal maps are applied in the geometry's tangent frame, which follows
+  // attribute0. Warn when a normal-map sampler reads other coordinates.
+  void warnIfNormalMapNotOnAttribute0(
+      const Sampler *sampler, const char *paramName) const;
+
  private:
   bool m_emissionWasSampleable{false};
   vec3 m_lastEmissionAverage{0.f};
@@ -78,7 +88,7 @@ template <typename T>
 inline void populateMaterialParameter(
     MaterialParameter &mp, T value, Sampler *sampler, const std::string &attrib)
 {
-  if (sampler && sampler->isValid()) {
+  if (sampler && sampler->canBind()) {
     mp.type = MaterialParameterType::SAMPLER;
     mp.sampler = sampler->index();
   } else if (!attrib.empty()) {

@@ -29,13 +29,16 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "gpu/adjustNormalForView.h"
 #include "gpu/evalMaterialParameters.h"
+#include "gpu/normalMapFrame.h"
 #include "gpu/gpu_decl.h"
 #include "gpu/gpu_objects.h"
 #include "gpu/shadingState.h"
 
 #include <anari/anari_cpp/ext/linalg.h>
 #include <mi/neuraylib/target_code_types.h>
+#include <mi/neuraylib/version.h>
 #include <optix_device.h>
 #include <glm/ext/matrix_float2x4.hpp>
 #include <glm/ext/vector_float4.hpp>
@@ -59,10 +62,17 @@ using EmissionIntensityExprFunc = mi::neuraylib::Material_function<vec3>::Type;
 using ShadingStateMaterial = mi::neuraylib::Shading_state_material;
 using ResourceData = mi::neuraylib::Resource_data;
 
+#if MI_NEURAYLIB_API_VERSION >= 58
+// MDL-SDK 2026.0.0 added a color-mode template parameter (default: RGB).
+using BsdfSampleData = mi::neuraylib::Bsdf_sample_data<>;
+using BsdfPdfData = mi::neuraylib::Bsdf_pdf_data<>;
+#else
 using BsdfSampleData = mi::neuraylib::Bsdf_sample_data;
+using BsdfPdfData = mi::neuraylib::Bsdf_pdf_data;
+#endif
+
 using BsdfEvaluateData =
     mi::neuraylib::Bsdf_evaluate_data<mi::neuraylib::DF_HSM_NONE>;
-using BsdfPdfData = mi::neuraylib::Bsdf_pdf_data;
 using BsdfAuxiliaryData =
     mi::neuraylib::Bsdf_auxiliary_data<mi::neuraylib::DF_HSM_NONE>;
 
@@ -90,32 +100,36 @@ VISRTX_CALLABLE void __direct_callable__init(MDLShadingState *shadingState,
   auto position = hit->hitpoint;
   auto Ns = hit->Ns;
   auto Ng = hit->Ng;
-  auto tU = hit->tU;
-  auto tV = hit->tV;
 
   // One texture space per ANARI attribute0..3; matches kNumTextureSpaces in
-  // libmdl/MDLBackendConfig.h. Tangent frame is the geometry's; multi-UV
-  // materials reuse it for every slot (no per-attribute tangent track yet).
-  shadingState->textureCoords[0] =
-      readAttributeValue(MaterialAttribute::ATTRIB_0, *hit);
-  shadingState->textureCoords[1] =
-      readAttributeValue(MaterialAttribute::ATTRIB_1, *hit);
-  shadingState->textureCoords[2] =
-      readAttributeValue(MaterialAttribute::ATTRIB_2, *hit);
-  shadingState->textureCoords[3] =
-      readAttributeValue(MaterialAttribute::ATTRIB_3, *hit);
+  // libmdl/MDLBackendConfig.h. Without authored tangents, each slot follows
+  // its own chart. Arbitrary coordinate remapping in MDL is not tracked.
+  static_assert(libmdl::kNumTextureSpaces == 4);
+  auto &attributes = shadingState->textureHandler;
+  attributes.sceneDataFloat = nullptr;
+  attributes.volumeSceneData = nullptr;
+  attributes.attributePresentMask = 0;
+  attributes.attributeUniformMask = 0;
+  // Resolve once per hit for both texture coordinates and named scene data.
+  // Presence is independent of numeric validity; data_isvalid uses only it.
+  for (unsigned int i = 0; i < 5; ++i) {
+    const auto source = resolveAttribute(MaterialAttribute(i), *hit);
+    const vec4 value = readAttributeValue(source, *hit);
+    if (source.isPresent())
+      attributes.attributePresentMask |= 1u << i;
+    if (source.isUniform())
+      attributes.attributeUniformMask |= 1u << i;
+    if (i < 4) {
+      shadingState->textureCoords[i] = vec3(value);
+      attributes.attributeW[i] = value.w;
+      const auto frame = resolveTangentFrame(*hit, source, mat4(1.f));
+      shadingState->textureTangentsU[i] = frame.t;
+      shadingState->textureTangentsV[i] = frame.b;
+    } else
+      attributes.attributeColor = value;
+  }
 
-  shadingState->textureTangentsU[0] = tU;
-  shadingState->textureTangentsU[1] = tU;
-  shadingState->textureTangentsU[2] = tU;
-  shadingState->textureTangentsU[3] = tU;
-
-  shadingState->textureTangentsV[0] = tV;
-  shadingState->textureTangentsV[1] = tV;
-  shadingState->textureTangentsV[2] = tV;
-  shadingState->textureTangentsV[3] = tV;
-
-  shadingState->state.animation_time = 0.0f;
+  shadingState->state.animation_time = fd->mdlAnimationTime;
   shadingState->state.geom_normal = bit_cast<float3>(Ng);
   shadingState->state.normal = bit_cast<float3>(Ns);
   shadingState->state.position = bit_cast<float3>(position);
@@ -143,6 +157,10 @@ VISRTX_CALLABLE void __direct_callable__init(MDLShadingState *shadingState,
   shadingState->textureHandler.fd = fd;
   shadingState->textureHandler.samplers = md->samplers;
   shadingState->textureHandler.numSamplers = md->numSamplers;
+  shadingState->textureHandler.V = hit->V;
+  shadingState->textureHandler.normalAdapted = false;
+  shadingState->textureHandler.sceneData = md->sceneData;
+  shadingState->textureHandler.numSceneData = md->numSceneData;
   shadingState->resData = {nullptr, &shadingState->textureHandler};
 
   // Front facing for transmission
@@ -153,6 +171,17 @@ VISRTX_CALLABLE void __direct_callable__init(MDLShadingState *shadingState,
 
   // Init
   mdlInit(&shadingState->state, &shadingState->resData, shadingState->argBlock);
+
+  // adapt_normal only runs on a geometry.normal that differs from
+  // state::normal(); keep the plain shading normal valid for the viewer too.
+  // Done after init so normal maps still build on the unadjusted normal.
+  auto &textureHandler = shadingState->textureHandler;
+  if (!textureHandler.normalAdapted) {
+    textureHandler.shadingNormal = Ns;
+    textureHandler.normalAdapted = true;
+    shadingState->state.normal =
+        bit_cast<float3>(adjustNormalForView(Ng, hit->V, Ns));
+  }
 }
 
 // f(wo, wi) * cos, world space. MDL's bsdf_diffuse/bsdf_glossy already carry
@@ -189,8 +218,10 @@ vec3 __direct_callable__evalBsdf(
 
 // Signature must match the call inside shaderMDLSurface in MDLShader.cuh.
 VISRTX_CALLABLE
-NextRay __direct_callable__nextRay(
-    const MDLShadingState *shadingState, const Ray *ray, RandState *rs)
+NextRay __direct_callable__nextRay(const MDLShadingState *shadingState,
+    const Ray *ray,
+    RandState *rs,
+    const NextRayQmc *qmc)
 {
   // Sample
   BsdfSampleData sample_data = {};
@@ -202,8 +233,7 @@ NextRay __direct_callable__nextRay(
     sample_data.ior2 = make_float3(1.0f, 1.0f, 1.0f);
   }
   sample_data.k1 = make_float3(-ray->dir);
-  sample_data.xi = make_float4(
-      pcg_uniform(rs), pcg_uniform(rs), pcg_uniform(rs), pcg_uniform(rs));
+  sample_data.xi = materialUniform4(*rs, qmc);
 
   mdlBsdf_sample(&sample_data,
       &shadingState->state,
@@ -230,8 +260,7 @@ NextRay __direct_callable__nextRay(
   // the finite sampling pdf and are MIS-combined with NEE.
   const bool isSpecular =
       (sample_data.event_type & mi::neuraylib::BSDF_EVENT_SPECULAR) != 0;
-  const float pdf =
-      (isSpecular || (flags & NEXT_RAY_CONTINUES_THROUGH_SURFACE))
+  const float pdf = (isSpecular || (flags & NEXT_RAY_CONTINUES_THROUGH_SURFACE))
       ? INFINITY
       : sample_data.pdf;
   return NextRay{direction,
@@ -286,9 +315,9 @@ vec3 __direct_callable__evaluateEmission(
       &shadingState->state, &shadingState->resData, shadingState->argBlock);
 
   // Emitted radiance L(k1) = edf(k1) * intensity. `intensity` is radiant
-  // exitance (the material pre-multiplies by PI), and df::diffuse_edf's value is
-  // 1/PI, so this yields the authored radiance. The `cos/pdf` factors are the
-  // sample-path `edf_over_pdf` quantity, not part of radiance evaluation;
+  // exitance (the material pre-multiplies by PI), and df::diffuse_edf's value
+  // is 1/PI, so this yields the authored radiance. The `cos/pdf` factors are
+  // the sample-path `edf_over_pdf` quantity, not part of radiance evaluation;
   // including them cancelled to `intensity` and made emission PI x too bright.
   // Matches NVIDIA's df_cuda reference renderer. NOTE: assumes
   // intensity_radiant_exitance mode; intensity_power is not yet handled.
@@ -306,7 +335,7 @@ vec3 __direct_callable__evaluateTransmission(
 VISRTX_CALLABLE
 vec3 __direct_callable__evaluateNormal(const MDLShadingState *shadingState)
 {
-  return make_vec3(shadingState->state.normal);
+  return shadingState->textureHandler.shadingNormal;
 }
 
 // Env-MIS BSDF density at `wi` given outgoing `wo` (both world space): the

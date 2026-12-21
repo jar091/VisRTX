@@ -32,6 +32,7 @@
 #pragma once
 
 #include "gpu/gpu_math.h"
+#include "gpu/materialAttributes.h"
 #include "gpu/sbt.h"
 
 // optix
@@ -62,20 +63,6 @@ namespace visrtx {
 using RandState = PCGState;
 using DeviceObjectIndex = int32_t;
 
-enum class MaterialAttribute : uint8_t
-{
-  ATTRIB_0,
-  ATTRIB_1,
-  ATTRIB_2,
-  ATTRIB_3,
-  COLOR,
-  OBJECT_POSITION,
-  OBJECT_NORMAL,
-  WORLD_POSITION,
-  WORLD_NORMAL,
-  UNKNOWN
-};
-
 ///////////////////////////////////////////////////////////////////////////////
 // Objects ////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////
@@ -86,6 +73,7 @@ enum class CameraType
 {
   PERSPECTIVE,
   ORTHOGRAPHIC,
+  RAY_BUFFER,
   UNKNOWN
 };
 
@@ -105,6 +93,18 @@ struct OrthographicCameraGPUData
   vec3 pos_00;
 };
 
+// Per-pixel ray components; a null pointer means use the fallback (camera
+// position/direction, or the default t-range).
+struct RayBufferCameraGPUData
+{
+  const vec3 *org;
+  const vec3 *dir;
+  const float *tmin;
+  const float *tmax;
+  uvec2 size;
+  bool valid; // buffer dims match the frame size
+};
+
 struct CameraGPUData
 {
   CameraType type;
@@ -112,15 +112,15 @@ struct CameraGPUData
   vec3 pos;
   vec3 dir;
   vec3 up;
-  // Clip planes, perpendicular to 'dir': distances along 'dir' from 'pos'.
-  // Only camera rays are clipped (see applyCameraClipPlanes()); 0 and
-  // float max mean "no clipping".
-  float clipNear;
-  float clipFar;
+  // Clip plane distances along 'dir' from 'pos'; farPlane at FLT_MAX means no
+  // far clipping, and every Miss reports FLT_MAX as its depth (ADR 0011).
+  float nearPlane;
+  float farPlane;
   union
   {
     PerspectiveCameraGPUData perspective;
     OrthographicCameraGPUData orthographic;
+    RayBufferCameraGPUData rayBuffer;
   };
 };
 
@@ -137,6 +137,10 @@ enum class GeometryType
   SDF,
   NEURAL,
   ISOSURFACE,
+  // Analytic area-light proxy (ADR 0009). Not ANARI geometry and never backed
+  // by a Surface or a Material: it carries only the index of the light it
+  // stands for, and is traced through its own SBT slot.
+  LIGHT_PROXY,
   UNKNOWN
 };
 
@@ -218,6 +222,7 @@ struct QuadGeometryData
   const vec3 *vertices;
   AttributeDataSet vertexAttr;
   const vec3 *vertexNormals;
+  const vec4 *vertexTangents;
   bool cullBackfaces;
 };
 
@@ -317,6 +322,7 @@ struct GeometryGPUData
   GeometryType type{GeometryType::UNKNOWN};
   AttributeDataSet attr;
   AttributeDataSetUniform attrUniform;
+  bool attrUniformPresent[5];
   const uint32_t *primitiveId;
   // Object-space coordinate magnitude the analytic intersectors' arithmetic
   // runs at (max |AABB corner| over the geometry's primitives); 0 when unused.
@@ -348,6 +354,7 @@ enum class SamplerType
   TEXTURE3D,
   PRIMITIVE,
   TRANSFORM,
+  SPATIAL_FIELD,
   UNKNOWN
 };
 
@@ -381,6 +388,13 @@ struct PrimIDSamplerData
   uint32_t offset;
 };
 
+struct SpatialFieldSamplerData
+{
+  DeviceObjectIndex index;
+  float lower[3];
+  float upper[3];
+};
+
 struct SamplerGPUData
 {
   SamplerType type{SamplerType::UNKNOWN};
@@ -398,6 +412,7 @@ struct SamplerGPUData
     Image2DData image2D;
     Image3DData image3D;
     PrimIDSamplerData primitive;
+    SpatialFieldSamplerData spatialField;
   };
 };
 
@@ -492,11 +507,17 @@ struct MaterialGPUData
 
   struct MDL
   {
+    const MDLSceneDataBinding *sceneData;
+    uint32_t numSceneData;
     const char *argBlock;
+    const char *volumeArgBlock;
+    uint32_t implementationIndex;
     uint32_t numSamplers;
     // Should be sized according to MDL's execution context
     // configuration. See MDLCompiler.cpp.
     DeviceObjectIndex samplers[32];
+    uint32_t numVolumeSamplers;
+    DeviceObjectIndex volumeSamplers[32];
   };
 
   uint32_t callableBaseIndex{~0u};
@@ -505,6 +526,8 @@ struct MaterialGPUData
   // constant 1.0, transmission constant 0.0, no opacity/transmission
   // sampler. Shadow anyhit short-circuits via optixTerminateRay.
   bool isFullyOpaque{false};
+  // The compiled surface BSDF root is exactly diffuse_reflection_bsdf.
+  bool matchedMdlDiffuse{false};
 
   // Emission is a nonzero constant (not attribute/sampler bound). The NEE
   // sampler fast-path uses it to bake the radiance instead of evaluating the
@@ -541,13 +564,17 @@ struct SurfaceGPUData
 
 // Spatial Fields //
 
+constexpr int MACROCELL_SIZE = 8;
+
 struct UniformGridData
 {
   ivec3 dims;
   box3 objectBounds;
+  float nvdbFastRayLimit{-1.f}; // object units; nonpositive disables FP32
   box1 *valueRanges; // min/max ranges
-  float2 *opacityBounds; // Per-cell α bounds (.x = min, .y = max) over the TF
-                         // lookup.
+  // Local regular NanoVDB appends the whole-field union after the spatial
+  // cells. Zero denotes no local NVDB partition (a collapsed grid uses [0]).
+  size_t nvdbUnionCell{0};
 };
 
 enum class SpatialFieldFilter : uint8_t
@@ -640,12 +667,14 @@ struct SpatialFieldGPUData
 enum class VolumeType
 {
   TF1D,
+  PRINCIPLED,
+  MDL,
   UNKNOWN
 };
 
 struct TF1DVolumeGPUData
 {
-  DeviceObjectIndex field;
+  float2 *opacityBounds{nullptr}; // Per-cell opacity: .x = min, .y = max
   cudaTextureObject_t tfTex{};
   box1 valueRange;
   float oneOverUnitDistance;
@@ -653,17 +682,55 @@ struct TF1DVolumeGPUData
   float uniformOpacity;
 };
 
+struct MDLVolumeFieldBinding
+{
+  uint32_t id;
+  DeviceObjectIndex field;
+};
+
 struct VolumeGPUData
 {
-  VolumeType type{VolumeType::TF1D};
+  VolumeType type{VolumeType::UNKNOWN};
+  DeviceObjectIndex field{-1};
   union
   {
     TF1DVolumeGPUData tf1d{};
+    struct
+    {
+      vec3 scattering;
+      float density;
+      // Negative: use per-cell field bounds. Otherwise this bounds all cells.
+      float globalDensityMax;
+      float anisotropy;
+    } principled;
+    struct
+    {
+      DeviceObjectIndex material;
+      float extinctionMajorant;
+      uint32_t fieldNameId;
+      uint32_t numAuxiliaryFields;
+      const MDLVolumeFieldBinding *auxiliaryFields;
+    } mdl;
   } data;
   float stepSize;
   box3 bounds;
   uint32_t id;
 };
+
+enum class VolumeEvent { None, Appearance, Scatter };
+
+VISRTX_HOST_DEVICE VolumeEvent volumeEvent(const VolumeGPUData &volume)
+{
+  switch (volume.type) {
+  case VolumeType::TF1D:
+    return VolumeEvent::Appearance;
+  case VolumeType::PRINCIPLED:
+  case VolumeType::MDL:
+    return VolumeEvent::Scatter;
+  default:
+    return VolumeEvent::None;
+  }
+}
 
 // Lights //
 
@@ -697,11 +764,12 @@ struct SphereLightGPUData
   vec3 position;
   float intensity;
   float radius;
-  float oneOverArea;
 };
 
 struct RectLightGPUData
 {
+  cudaTextureObject_t colorMap;
+  vec3 colorMapMean;
   vec3 position;
   vec3 edge1;
   vec3 edge2;
@@ -712,6 +780,12 @@ struct RectLightGPUData
     unsigned int back : 1;
   } side;
   float oneOverArea;
+  float coneAngle;
+  float innerAngle;
+  float cosOuterAngle;
+  float cosInnerAngle;
+  float focus;
+  vec3 focusTint;
 };
 
 struct SpotLightGPUData
@@ -743,7 +817,6 @@ struct HDRILightGPUData
   const float *marginalCDF;
   const float *conditionalCDF;
   float scale;
-  bool visible;
   float pdfWeight;
 #ifdef VISRTX_ENABLE_HDRI_SAMPLING_DEBUG
   uint32_t *samples; // pixelmap of sample counts
@@ -768,6 +841,16 @@ struct LightGPUData
 {
   LightType type{LightType::UNKNOWN};
   vec3 color;
+  // khr_light_primary_visibility `visible`: does the light show to CAMERA rays.
+  // It never affects illumination, NEE, or the light's appearance in
+  // reflections/GI. Lives here rather than on each subtype because the answer
+  // is the same question for all of them, and a per-subtype copy forced every
+  // reader through a type cascade to find it.
+  //
+  // Only meaningful for a light with extent -- quad, ring, the sphere a point
+  // light becomes at radius > 0, and the HDRI backdrop. `spot` and
+  // `directional` are delta lights that accept the parameter and ignore it.
+  bool visible{true};
   union
   {
     DirectionalLightGPUData distant;
@@ -816,9 +899,41 @@ struct InstanceLightGPUData
   // emission against the REAL instance (instance-uniform attributes resolve
   // like the path-hit deposit). -1 for authored/HDRI lights.
   DeviceObjectIndex surfaceInstanceIndex = -1;
+  // Synthesizing Surface registry slot, not its (non-unique) ANARI id.
+  DeviceObjectIndex emitterSurface = -1;
+  // Does this instance have an entry in the light-proxy BLAS (ADR 0009)? An
+  // area light can be skipped -- a degenerate rect, a ring whose inner radius
+  // swallows it, an empty AABB -- and then no BSDF continuation can ever hit
+  // it. NEE must not MIS-weight against a technique that cannot reach the
+  // light, or the down-weighting is energy nothing deposits back.
+  bool hasAreaProxy = false;
+};
+
+// One traceable analytic area-light proxy (ADR 0009). Carries ONLY the identity
+// of the light it represents: every shape and radiometric parameter is read
+// from registry.lights[lightIndex], so a proxy cannot drift from its light.
+//
+// lightInstanceIndex points at the WorldGPUData::lightInstances slot this proxy
+// stands for, which is what lets the hit side recover the exact pick
+// probability the NEE sampler used for that same instance.
+struct LightProxyGPUData
+{
+  DeviceObjectIndex lightIndex; // Index into registry.lights[]
+  DeviceObjectIndex lightInstanceIndex; // Index into world.lightInstances[]
+  mat4 xfm; // Instance transform, matching the light instance
+  // inverse(xfm). The ring and sphere proxies are intersected in the light's
+  // own frame, which is what makes the hittable set exactly the samplable set
+  // under a non-uniform scale (see intersectRing).
+  mat4 worldToObject;
 };
 
 // World //
+
+struct VolumeEmitterGPUData
+{
+  uint32_t instance, domain; // world TLAS record and local GAS SBT index
+  double worldVolume;
+};
 
 struct WorldGPUData
 {
@@ -828,6 +943,9 @@ struct WorldGPUData
 
   const InstanceVolumeGPUData *volumeInstances;
   size_t numVolumeInstances;
+  const VolumeEmitterGPUData *volumeEmitters;
+  size_t numVolumeEmitters;
+  bool hasTraversalOwnedVolumeSource;
   OptixTraversableHandle volumesTraversable;
 
   const InstanceLightGPUData *lightInstances;
@@ -836,16 +954,23 @@ struct WorldGPUData
   const InstanceLightGPUData *hdriLightInstances;
   size_t numHdriLightInstances;
 
+  // Analytic area-light proxies (ADR 0009), one per rect/ring light instance.
+  // These add NO entry to the light pick CDF -- they are a second
+  // representation of lights already in lightInstances, so double counting is
+  // structurally impossible rather than something tests must catch.
+  const LightProxyGPUData *lightProxies;
+  size_t numLightProxies;
+
   // Power-proportional Light Pick (built in World::buildInstanceLightGPUData).
   // Normalized cumulative Pick Power over lightInstances (length
   // numLightInstances, last entry == 1); pick a slot with inverseSampleCDF.
   // Double so a dim light's mass (below float epsilon of the total) survives the
   // adjacent-difference of two ≈1.0 CDF values — else it is unselectable while
   // the hit-side pNee is still positive, biasing the deposit's MIS weight. (The
-  // 24-bit pick sample floors selection at ~2^-24 regardless; the double CDF only
-  // widens which dim slots the differencing can resolve, not which are reachable.)
+  // surface pick still has a 24-bit draw grid. The medium pick counts actual
+  // 32-bit power-bin draws and mixes in uniform instance selection.)
   const double *lightPickCdf;
-  // Per-slot discrete pick probability power_i/total (length numLightInstances),
+  // Surface pick: per-slot power_i/total (length numLightInstances),
   // precomputed host-side. Read this directly instead of differencing adjacent
   // lightPickCdf entries: a standalone float represents a selected dim light's
   // mass accurately, where the adjacent-difference of two ≈1.0 values would not.
@@ -926,9 +1051,43 @@ union RendererBackgroundGPUData
   cudaTextureObject_t texobj;
 };
 
+enum class FogMode
+{
+  NONE,
+  LINEAR,
+  EXP,
+  EXP2
+};
+
+enum class FogDistanceMetric
+{
+  VIEW_DEPTH,
+  RAY_DISTANCE
+};
+
+enum class FogColorSource
+{
+  CONSTANT,
+  BACKGROUND
+};
+
+struct FogGPUData
+{
+  FogMode mode;
+  FogDistanceMetric distanceMetric;
+  FogColorSource colorSource;
+  vec3 color;
+  // Preserve accepted subnormal FLOAT32 parameters under GPU fast-math FTZ.
+  double start;
+  double end;
+  double density;
+};
+
 struct RendererGPUData
 {
+  uint32_t mdlVolumeCallableBaseIndex;
   RendererParametersGPUData params;
+  FogGPUData fog;
   BackgroundMode backgroundMode;
   RendererBackgroundGPUData background;
   glm::vec3 ambientColor;
@@ -994,13 +1153,13 @@ struct FramebufferGPUData
   FrameBuffers buffers;
   int frameID;
   int checkerboardID;
-  float invFrameID;
   glm::uvec2 size;
   glm::vec2 invSize;
 };
 
 struct FrameGPUData
 {
+  float mdlAnimationTime;
   FramebufferGPUData fb;
   RendererGPUData renderer;
   WorldGPUData world;
@@ -1036,6 +1195,9 @@ struct ScreenSample
   // applyShadowRussianRoulette so dim-contribution shadow rays terminate
   // sooner. Default 1.0 = full-precision RR (current behaviour).
   float shadowContribWeight;
+  // Keep positive transmittance on a bounded volume-emitter connection;
+  // low T alone cannot rule out a bright source. Local to this trace.
+  bool preserveVolumeTransmittance{false};
 };
 
 } // namespace visrtx

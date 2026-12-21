@@ -36,6 +36,7 @@
 #include "Image2D.h"
 #include "Image3D.h"
 #include "PrimitiveSampler.h"
+#include "SpatialFieldSampler.h"
 #include "TransformSampler.h"
 #include "UnknownSampler.h"
 
@@ -59,10 +60,17 @@ Sampler *Sampler::createInstance(std::string_view subtype, DeviceGlobalState *d)
     return new Image3D(d);
   else if (subtype == "primitive")
     return new PrimitiveSampler(d);
+  else if (subtype == "spatialField")
+    return new SpatialFieldSampler(d);
   else if (subtype == "transform")
     return new TransformSampler(d);
   else
     return new UnknownSampler(subtype, d);
+}
+
+bool Sampler::canBind() const
+{
+  return isValid();
 }
 
 vec4 Sampler::averageValue() const
@@ -108,6 +116,11 @@ SamplerGPUData Sampler::gpuData() const
   retval.outTransform = m_outTransform;
   retval.outOffset = m_outOffset;
   return retval;
+}
+
+const std::string &Sampler::inAttribute() const
+{
+  return m_inAttribute;
 }
 
 MaterialAttribute attributeFromString(const std::string &str)

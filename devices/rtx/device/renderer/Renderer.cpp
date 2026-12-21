@@ -30,8 +30,6 @@
  */
 
 #include "Renderer.h"
-// helium
-#include <helium/utility/TimeStamp.h>
 
 // specific renderers
 #include "Debug.h"
@@ -43,12 +41,18 @@
 
 #include "gpu/gpu_decl.h"
 #include "gpu/shadingState.h"
+#ifdef USE_MDL
+#include "mdl/MdlCallablePrograms.h"
+#endif
 #include "utility/AnariTypeHelpers.h"
 
 // std
 #include <optix_types.h>
-#include <cassert>
 #include <stdlib.h>
+#include <cassert>
+#include <cmath>
+#include <numeric>
+#include <optional>
 #include <string_view>
 // this include may only appear in a single source file:
 #include <optix_function_table_definition.h>
@@ -165,7 +169,11 @@ Renderer::~Renderer()
 
 void Renderer::commitParameters()
 {
-  m_backgroundImage = getParamObject<Array2D>("background");
+  auto *backgroundImage = getParamObject<Array2D>("background");
+  // Dropping the old array may free its storage; destroy what refers to it.
+  if (backgroundImage != m_backgroundImage.get())
+    cleanup();
+  m_backgroundImage = backgroundImage;
   m_bgColor = getParam<vec4>("background", vec4(vec3(0.f), 1.f));
   m_spp = getParam<int>("pixelSamples", 1);
   m_ambientColor = getParam<vec3>("ambientColor", vec3(1.f));
@@ -194,8 +202,7 @@ void Renderer::commitParameters()
   // TRIM tracks this many of the brightest samples per pixel and trims the ones
   // a base-excluding threshold flags as outliers. Small: per-pixel memory is
   // trim*vec4 and a handful covers the firefly count of any one pixel.
-  m_fireflyFilterTrim =
-      std::clamp(getParam<int>("fireflyFilterTrim", 4), 1, 8);
+  m_fireflyFilterTrim = std::clamp(getParam<int>("fireflyFilterTrim", 4), 1, 8);
   m_sampleLimit = getParam<int>("sampleLimit", 128);
   m_cullTriangleBF = getParam<bool>("cullTriangleBackfaces", false);
   m_volumeSamplingRate =
@@ -204,6 +211,153 @@ void Renderer::commitParameters()
   m_cutPlane = getParam<vec4>("cutPlane", vec4(0.f));
   if (m_checkerboard)
     m_spp = 1;
+}
+
+// Defaults mirror visrtx_renderer_fog.json, the object-info source of truth;
+// the generated schema is not loadable at runtime, so they are restated here.
+static const vec3 kDefaultFogColor{1.f};
+static constexpr float kDefaultFogStart = 0.f;
+static constexpr float kDefaultFogEnd = 1.f;
+static constexpr float kDefaultFogDensity = 1.f;
+
+void Renderer::reportInvalidFog(const char *name)
+{
+  reportMessage(ANARI_SEVERITY_WARNING,
+      "invalid %s; disabling fog for this committed configuration",
+      name);
+}
+
+bool Renderer::hasValidFogType(const char *name, ANARIDataType type)
+{
+  if (!hasParam(name) || hasParam(name, type))
+    return true;
+  reportInvalidFog(name);
+  return false;
+}
+
+std::optional<FogMode> Renderer::parseFogMode()
+{
+  if (!hasValidFogType("fogMode", ANARI_STRING))
+    return std::nullopt;
+  const auto mode = getParamString("fogMode", "none");
+  if (mode == "none")
+    return FogMode::NONE;
+  if (mode == "linear")
+    return FogMode::LINEAR;
+  if (mode == "exp")
+    return FogMode::EXP;
+  if (mode == "exp2")
+    return FogMode::EXP2;
+  reportInvalidFog("fogMode");
+  return std::nullopt;
+}
+
+std::optional<FogDistanceMetric> Renderer::parseFogDistanceMetric()
+{
+  if (!hasValidFogType("fogDistanceMetric", ANARI_STRING))
+    return std::nullopt;
+  const auto metric = getParamString("fogDistanceMetric", "viewDepth");
+  if (metric == "viewDepth")
+    return FogDistanceMetric::VIEW_DEPTH;
+  if (metric == "rayDistance")
+    return FogDistanceMetric::RAY_DISTANCE;
+  reportInvalidFog("fogDistanceMetric");
+  return std::nullopt;
+}
+
+std::optional<FogColorSource> Renderer::parseFogColorSource()
+{
+  if (!hasValidFogType("fogColorSource", ANARI_STRING))
+    return std::nullopt;
+  const auto source = getParamString("fogColorSource", "constant");
+  if (source == "constant")
+    return FogColorSource::CONSTANT;
+  if (source == "background")
+    return FogColorSource::BACKGROUND;
+  reportInvalidFog("fogColorSource");
+  return std::nullopt;
+}
+
+std::optional<vec3> Renderer::parseFogColor()
+{
+  if (!hasValidFogType("fogColor", ANARI_FLOAT32_VEC3))
+    return std::nullopt;
+  const auto color = getParam<vec3>("fogColor", kDefaultFogColor);
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(color[i]) || color[i] < 0.f) {
+      reportInvalidFog("fogColor");
+      return std::nullopt;
+    }
+  }
+  return color;
+}
+
+bool Renderer::parseFogLinearRange(FogGPUData &fog)
+{
+  if (!hasValidFogType("fogStart", ANARI_FLOAT32)
+      || !hasValidFogType("fogEnd", ANARI_FLOAT32))
+    return false;
+  const float start = getParam<float>("fogStart", kDefaultFogStart);
+  const float end = getParam<float>("fogEnd", kDefaultFogEnd);
+  if (!std::isfinite(start) || start < 0.f) {
+    reportInvalidFog("fogStart");
+    return false;
+  }
+  if (!std::isfinite(end) || end <= start) {
+    reportInvalidFog("fogEnd");
+    return false;
+  }
+  fog.start = start;
+  fog.end = end;
+  return true;
+}
+
+bool Renderer::parseFogDensity(FogGPUData &fog)
+{
+  if (!hasValidFogType("fogDensity", ANARI_FLOAT32))
+    return false;
+  const float density = getParam<float>("fogDensity", kDefaultFogDensity);
+  if (!std::isfinite(density) || density < 0.f) {
+    reportInvalidFog("fogDensity");
+    return false;
+  }
+  fog.density = density;
+  return true;
+}
+
+// nullopt means "no effective fog this Commit": either mode none, or an
+// invalid active setting that was warned about. Inactive settings are not
+// validated, and an invalid Commit never keeps a previously effective fog.
+std::optional<FogGPUData> Renderer::parseFogParameters()
+{
+  const auto mode = parseFogMode();
+  if (!mode || *mode == FogMode::NONE)
+    return std::nullopt;
+
+  FogGPUData fog{};
+  fog.mode = *mode;
+
+  const auto metric = parseFogDistanceMetric();
+  if (!metric)
+    return std::nullopt;
+  fog.distanceMetric = *metric;
+
+  const auto source = parseFogColorSource();
+  if (!source)
+    return std::nullopt;
+  fog.colorSource = *source;
+  if (fog.colorSource == FogColorSource::CONSTANT) {
+    const auto color = parseFogColor();
+    if (!color)
+      return std::nullopt;
+    fog.color = *color;
+  }
+
+  const bool rangeOk = fog.mode == FogMode::LINEAR ? parseFogLinearRange(fog)
+                                                   : parseFogDensity(fog);
+  if (!rangeOk)
+    return std::nullopt;
+  return fog;
 }
 
 void Renderer::finalize()
@@ -218,7 +372,9 @@ void Renderer::finalize()
       return; // m_backgroundTexture stays null -> COLOR background fallback
     }
     const bool isFp = isFloat(fmt);
-    auto cuArray = m_backgroundImage->acquireCUDAArray();
+    const cudaArray_t cuArray = m_backgroundImage->cudaArray();
+    if (!cuArray)
+      return;
     m_backgroundTexture = makeCudaTextureObject2D(cuArray,
         !isFp,
         "linear",
@@ -241,6 +397,7 @@ Span<std::string> Renderer::missSbtNames() const
 
 void Renderer::populateFrameData(FrameGPUData &fd) const
 {
+  fd.renderer.mdlVolumeCallableBaseIndex = m_mdlVolumeCallableBaseIndex;
   if (m_backgroundImage && m_backgroundTexture) {
     fd.renderer.backgroundMode = BackgroundMode::IMAGE;
     fd.renderer.background.texobj = m_backgroundTexture;
@@ -248,6 +405,7 @@ void Renderer::populateFrameData(FrameGPUData &fd) const
     fd.renderer.backgroundMode = BackgroundMode::COLOR;
     fd.renderer.background.color = m_bgColor;
   }
+  fd.renderer.fog = m_fog;
   fd.renderer.ambientColor = m_ambientColor;
   fd.renderer.ambientIntensity = m_ambientIntensity;
   fd.renderer.occlusionDistance = m_occlusionDistance;
@@ -262,16 +420,29 @@ void Renderer::populateFrameData(FrameGPUData &fd) const
   fd.renderer.cutPlane = m_cutPlane;
 }
 
+#ifdef USE_MDL
+// The MDL registry is owned by the coordinator thread (ADR 0009); read its
+// update timestamp through the coordinator so this render-thread check never
+// races a concurrent compile mutating the registry.
+static libmdl::TimeStamp mdlLibraryUpdateTime(DeviceGlobalState *state)
+{
+  auto &mdl = *state->mdl;
+  return mdl.coordinator.invokeSerial(
+      [&] { return mdl.materialRegistry.getLastUpdateTime(); });
+}
+#endif
+
 OptixPipeline Renderer::pipeline()
 {
-#ifndef USE_MDL
-  if (!m_pipeline)
-#else
-  if (!m_pipeline
-      || (deviceState()->mdl
-          && (deviceState()->mdl->materialRegistry.getLastUpdateTime()
-              > m_lastMDLMaterialLibraryUpdateCheck)))
+  bool needsBuild = !m_pipeline;
+#ifdef USE_MDL
+  if (deviceState()->mdl) {
+    const auto version = mdlLibraryUpdateTime(deviceState());
+    needsBuild = m_pipeline ? version != m_mdlPipelineVersion
+                            : version != m_failedMdlModuleVersion;
+  }
 #endif
+  if (needsBuild)
     initOptixPipeline();
 
   return m_pipeline;
@@ -279,17 +450,9 @@ OptixPipeline Renderer::pipeline()
 
 const OptixShaderBindingTable *Renderer::sbt()
 {
-#ifndef USE_MDL
-  if (!m_pipeline)
-#else
-  if (!m_pipeline
-      || (deviceState()->mdl
-          && (deviceState()->mdl->materialRegistry.getLastUpdateTime()
-              > m_lastMDLMaterialLibraryUpdateCheck)))
-#endif
-
-    initOptixPipeline();
-
+  // Frame requests the SBT only after pipeline() succeeds. Never rebuild here:
+  // the SBT must belong to the handle already selected for this launch.
+  assert(m_pipeline);
   return &m_sbt;
 }
 
@@ -508,13 +671,47 @@ void Renderer::initOptixPipeline()
               ANARI_SEVERITY_DEBUG, "PG Hitgroup Log (Custom):\n%s", log);
         }
       }
+
+      // Light proxies (ADR 0009)
+      //
+      // A dedicated slot with its own closest-hit, because a proxy has no
+      // Surface, Material or Geometry record and the shading CH dereferences
+      // all three. A renderer that does not name a proxy CH gets the inert
+      // default, and its rays never set the proxy visibility bits anyway.
+      {
+        OptixProgramGroupOptions pgOptions = {};
+        OptixProgramGroupDesc pgDesc = {};
+        pgDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+        pgDesc.hitgroup.moduleCH = shadingModule;
+        pgDesc.hitgroup.entryFunctionNameCH = hgn.lightProxyClosestHit.empty()
+            ? hgn.closestHit.c_str()
+            : hgn.lightProxyClosestHit.c_str();
+
+        pgDesc.hitgroup.moduleIS = state.intersectionModules.customIntersectors;
+        pgDesc.hitgroup.entryFunctionNameIS = "__intersection__lightProxy";
+
+        sizeof_log = sizeof(log);
+        OPTIX_CHECK(optixProgramGroupCreate(state.optixContext,
+            &pgDesc,
+            1,
+            &pgOptions,
+            log,
+            &sizeof_log,
+            &m_hitgroupPGs[i++]));
+
+        if (sizeof_log > 1) {
+          reportMessage(
+              ANARI_SEVERITY_DEBUG, "PG Hitgroup Log (Light Proxy):\n%s", log);
+        }
+      }
     }
   }
 
   // Callables
+  constexpr auto FIXED_CALLABLES_COUNT = size_t(SbtCallableEntryPoints::Last);
+  std::vector<size_t> mdlRecordGroups;
   {
     // Reserve space for fixed shaders + samplers before MDL
-    constexpr auto FIXED_CALLABLES_COUNT = int(SbtCallableEntryPoints::Last);
     std::vector<OptixProgramGroupDesc> callableDescs(FIXED_CALLABLES_COUNT);
 
     // Fixed material shaders: Matte, PhysicallyBased
@@ -561,8 +758,7 @@ void Renderer::initOptixPipeline()
     callableDescs[SBT_CALLABLE_MATTE_OFFSET
         + int(SurfaceShaderEntryPoints::EvaluateNormal)] = callableDesc;
 
-    callableDesc.callables.entryFunctionNameDC =
-        "__direct_callable__evalBsdf";
+    callableDesc.callables.entryFunctionNameDC = "__direct_callable__evalBsdf";
 
     callableDescs[SBT_CALLABLE_MATTE_OFFSET
         + int(SurfaceShaderEntryPoints::EvalBsdf)] = callableDesc;
@@ -609,8 +805,7 @@ void Renderer::initOptixPipeline()
     callableDescs[SBT_CALLABLE_PHYSICALLYBASED_OFFSET
         + int(SurfaceShaderEntryPoints::EvaluateNormal)] = callableDesc;
 
-    callableDesc.callables.entryFunctionNameDC =
-        "__direct_callable__evalBsdf";
+    callableDesc.callables.entryFunctionNameDC = "__direct_callable__evalBsdf";
     callableDescs[SBT_CALLABLE_PHYSICALLYBASED_OFFSET
         + int(SurfaceShaderEntryPoints::EvalBsdf)] = callableDesc;
 
@@ -870,109 +1065,144 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeCustom";
     callableDescs[SBT_CALLABLE_CUSTOM_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__sampleSpatialFieldPoint";
+    callableDescs[int(SbtCallableEntryPoints::SpatialFieldSamplePoint)] =
+        samplerDesc;
 
 #ifdef USE_MDL
     if (state.mdl) {
-      for (const auto &ptxBlob : state.mdl->materialRegistry.getPtxBlobs()) {
-        if (ptxBlob.empty()) {
-          for (auto i = 0; i < int(SurfaceShaderEntryPoints::Count); i++) {
-            callableDescs.push_back({});
-          }
-          continue;
-        }
+      // Copy bytes and their version on the registry's owning thread. Material
+      // releases may clear/reuse slots while the modules build below; no span
+      // into registry storage may escape this task.
+      auto snapshot = state.mdl->coordinator.invokeSerial(
+          [&] { return state.mdl->materialRegistry.ptxSnapshot(); });
+      // Independent sparse sections: all surfaces, then all volumes. Module
+      // ownership/dedup remains independent of placement and argument layouts.
+      const size_t materialSlots = snapshot.blobs.size();
+      assert(snapshot.volumeBlobs.size() == materialSlots);
+      m_mdlVolumeCallableBaseIndex =
+          mdlVolumeCallableBase(uint32_t(materialSlots));
+      std::vector<std::vector<char>> ptxBlobs;
+      ptxBlobs.reserve(2 * materialSlots);
+      for (auto &blob : snapshot.blobs)
+        ptxBlobs.push_back(std::move(blob));
+      for (auto &blob : snapshot.volumeBlobs)
+        ptxBlobs.push_back(std::move(blob));
+
+      const auto pipelineCompileOptions =
+          makeVisRTXOptixPipelineCompileOptions();
+
+      // Phase 1: create each unique MDL OptiX module in parallel on the compile
+      // pool -- optixModuleCreate on one context is thread-safe (the built-in
+      // renderer modules already build this way). Each task has its own log
+      // buffer. The SBT assembly in phase 2 stays serial, so callable order --
+      // and thus every material's SBT offset -- is exactly the serial order.
+      struct ModuleBuild
+      {
         OptixModule module = {};
-        OptixModuleCompileOptions moduleCompileOptions = {};
-        moduleCompileOptions.maxRegisterCount =
-            OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
-#ifdef NDEBUG
-        moduleCompileOptions.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
-        moduleCompileOptions.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_DEFAULT;
-#else
-        moduleCompileOptions.optLevel = OPTIX_COMPILE_OPTIMIZATION_LEVEL_0;
-        moduleCompileOptions.debugLevel =
-            OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL; // Could be FULL is -G can be
-                                               // enabled at compile time
-#endif
-        moduleCompileOptions.numPayloadTypes = 0;
-        moduleCompileOptions.payloadTypes = 0;
-
-        auto pipelineCompileOptions = makeVisRTXOptixPipelineCompileOptions();
-
-        // optix*Create writes the actual log length back into sizeof_log (which
-        // can exceed sizeof(log) on a verbose material). Reset it to the buffer
-        // capacity before every call, or a later call in this per-material loop
-        // would treat the stale (>2048) value as the capacity and overflow log.
-        sizeof_log = sizeof(log);
-        OPTIX_CHECK(optixModuleCreate(state.optixContext,
-            &moduleCompileOptions,
-            &pipelineCompileOptions,
-            std::data(ptxBlob),
-            std::size(ptxBlob),
-            log,
-            &sizeof_log,
-            &module));
-
-        // OPTIX_CHECK reports failures without unwinding, leaving `module`
-        // null on a failed create: fall back to the empty-slot placeholders
-        // instead of pushing a dead handle the release path would destroy.
-        if (!module) {
-          for (auto i = 0; i < int(SurfaceShaderEntryPoints::Count); i++) {
-            callableDescs.push_back({});
-          }
+        OptixResult result = OPTIX_SUCCESS;
+        std::string log;
+      };
+      // Share identical modules to avoid redundant compilation/linker input
+      // and duplicate-symbol failures on OptiX 9.1. Material metadata and SBT
+      // slots remain independent. Compare before moving bytes into build tasks.
+      // All slots share module/pipeline compile options; if those ever become
+      // per-material, they must also participate in this comparison.
+      std::vector<std::size_t> representatives(ptxBlobs.size());
+      std::iota(representatives.begin(), representatives.end(), std::size_t(0));
+      for (std::size_t i = 0; i < ptxBlobs.size(); ++i) {
+        if (ptxBlobs[i].empty())
           continue;
+        for (std::size_t j = 0; j < i; ++j) {
+          if (ptxBlobs[j] == ptxBlobs[i]) {
+            representatives[i] = representatives[j];
+            reportMessage(ANARI_SEVERITY_DEBUG,
+                "Reusing MDL OptiX module for slot %zu from slot %zu",
+                i,
+                representatives[i]);
+            break;
+          }
         }
-        m_mdlModules.push_back(module);
+      }
+      std::vector<OptixModule> modules(ptxBlobs.size());
+      std::vector<std::future<ModuleBuild>> builds(ptxBlobs.size());
+      for (std::size_t i = 0; i < ptxBlobs.size(); ++i) {
+        if (ptxBlobs[i].empty() || representatives[i] != i)
+          continue;
+        builds[i] =
+            state.mdl->coordinator.submit([optixContext = state.optixContext,
+                                              pipelineCompileOptions,
+                                              blob = std::move(ptxBlobs[i])] {
+              OptixModuleCompileOptions moduleCompileOptions = {};
+              moduleCompileOptions.maxRegisterCount =
+                  OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+#ifdef NDEBUG
+              moduleCompileOptions.optLevel =
+                  OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
+              moduleCompileOptions.debugLevel =
+                  OPTIX_COMPILE_DEBUG_LEVEL_DEFAULT;
+#else
+              moduleCompileOptions.optLevel =
+                  OPTIX_COMPILE_OPTIMIZATION_LEVEL_0;
+              moduleCompileOptions.debugLevel =
+                  OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
+#endif
+              moduleCompileOptions.numPayloadTypes = 0;
+              moduleCompileOptions.payloadTypes = 0;
 
-        OptixProgramGroupDesc callableDesc = {};
-        callableDesc.kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
-        callableDesc.callables.moduleDC = module;
-        auto mdlBaseOffset = callableDescs.size();
-
-        callableDesc.callables.entryFunctionNameDC = "__direct_callable__init";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__nextRay";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateTint";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateOpacity";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateEmission";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateTransmission";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateNormal";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evalBsdf";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluatePdf";
-        callableDescs.push_back(callableDesc);
-
-        // The pushes above are positional: slot N of this block must be the
-        // callable SurfaceShaderEntryPoints(N) names. Renaming an entry point
-        // without moving its push is otherwise silent -- the wrong callable
-        // sits at the right index and the material simply misbehaves.
-        assert(callableDescs.size() - mdlBaseOffset
-            == size_t(SurfaceShaderEntryPoints::Count));
+              ModuleBuild build;
+              char log[2048];
+              size_t sizeof_log = sizeof(log);
+              build.result = optixModuleCreate(optixContext,
+                  &moduleCompileOptions,
+                  &pipelineCompileOptions,
+                  std::data(blob),
+                  std::size(blob),
+                  log,
+                  &sizeof_log,
+                  &build.module);
+              build.log.assign(log, std::min(sizeof_log, sizeof(log)));
+              return build;
+            });
       }
 
-      m_lastMDLMaterialLibraryUpdateCheck =
-          deviceState()->mdl->materialRegistry.getLastUpdateTime();
+      // Collect every outstanding build before failing: other workers may
+      // already own modules. A failed live module is not an unused SBT slot.
+      bool buildFailed = false;
+      for (std::size_t i = 0; i < builds.size(); ++i) {
+        if (!builds[i].valid())
+          continue;
+        auto build = builds[i].get();
+        if (build.module)
+          m_mdlModules.push_back(build.module);
+        if (build.result != OPTIX_SUCCESS || !build.module) {
+          buildFailed = true;
+          reportMessage(ANARI_SEVERITY_ERROR,
+              "optixModuleCreate failed for an MDL material: %s",
+              build.log.c_str());
+        } else {
+          modules[i] = build.module;
+        }
+      }
+      if (buildFailed) {
+        releasePipeline();
+        // Remember the failed snapshot, not a newer update that may have
+        // arrived during the build. Never dispatch through its missing slot.
+        m_failedMdlModuleVersion = snapshot.timestamp;
+        return;
+      }
+
+      // Phase 2: preserve the sparse SBT order without submitting empty
+      // descriptors or adding placeholder handles to the ownership list.
+      for (std::size_t i = 0; i < materialSlots; ++i)
+        appendMdlSurfaceCallables(
+            callableDescs, mdlRecordGroups, modules[representatives[i]]);
+      for (std::size_t i = materialSlots; i < modules.size(); ++i)
+        appendMdlVolumeCallables(
+            callableDescs, mdlRecordGroups, modules[representatives[i]]);
+
+      m_mdlPipelineVersion = snapshot.timestamp;
     }
 #endif // defined(USE_MDL)
 
@@ -1081,11 +1311,14 @@ void Renderer::initOptixPipeline()
     m_sbt.hitgroupRecordStrideInBytes = sizeof(HitgroupRecord);
     m_sbt.hitgroupRecordCount = hitgroupRecords.size();
 
-    std::vector<MaterialRecord> materialRecords;
-    for (auto &mpg : m_materialPGs) {
-      MaterialRecord rec;
-      OPTIX_CHECK(optixSbtRecordPackHeader(mpg, &rec));
-      materialRecords.push_back(rec);
+    std::vector<MaterialRecord> materialRecords(
+        FIXED_CALLABLES_COUNT + mdlRecordGroups.size());
+    for (size_t i = 0; i < materialRecords.size(); ++i) {
+      const auto group = i < FIXED_CALLABLES_COUNT
+          ? i
+          : mdlRecordGroups[i - FIXED_CALLABLES_COUNT];
+      OPTIX_CHECK(
+          optixSbtRecordPackHeader(m_materialPGs[group], &materialRecords[i]));
     }
 
     m_materialRecordsBuffer.upload(materialRecords);
@@ -1114,6 +1347,10 @@ OptixPipelineCompileOptions makeVisRTXOptixPipelineCompileOptions()
 
 void Renderer::releasePipeline()
 {
+#ifdef USE_MDL
+  m_failedMdlModuleVersion.reset();
+#endif
+  m_mdlVolumeCallableBaseIndex = ~0u;
   // Reverse creation order: pipeline, then the program groups it linked, then
   // the modules the callables were built from.
   if (m_pipeline) {
@@ -1146,11 +1383,9 @@ void Renderer::releasePipeline()
 
 void Renderer::cleanup()
 {
-  if (m_backgroundImage) {
-    if (m_backgroundTexture) {
-      cudaDestroyTextureObject(m_backgroundTexture);
-      m_backgroundImage->releaseCUDAArray();
-    }
+  if (m_backgroundTexture) {
+    cudaDestroyTextureObject(m_backgroundTexture);
+    m_backgroundTexture = {};
   }
 }
 

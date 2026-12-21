@@ -33,7 +33,7 @@
 
 #include "Geometry.h"
 #include "array/Array1D.h"
-#include "utility/HostDeviceArray.h"
+#include "utility/DeviceBuffer.h"
 
 namespace visrtx {
 
@@ -58,13 +58,13 @@ struct SDF : public Geometry
   ~SDF() override;
 
   void commitParameters() override;
-  void finalize() override;
   bool isValid() const override;
 
   void populateBuildInput(OptixBuildInput &) const override;
   int optixGeometryType() const override;
 
  private:
+  bool prepare() override;
   GeometryGPUData gpuData() const override;
 
   helium::ChangeObserverPtr<Array1D> m_sdf;
@@ -78,7 +78,9 @@ struct SDF : public Geometry
   float m_distanceFromCamera{100.f};
   float m_noiseFactor{0.f};
 
-  HostDeviceArray<box3> m_aabbs;
+  DeviceBuffer m_alignedPrimitives;
+  const SDFPrimitive *m_primitives{nullptr};
+  DeviceBuffer m_aabbs;
   CUdeviceptr m_aabbsBufferPtr{};
   size_t m_numPrimitives{0};
 };

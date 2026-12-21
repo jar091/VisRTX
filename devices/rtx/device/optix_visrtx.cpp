@@ -31,10 +31,17 @@
 
 #include "optix_visrtx.h"
 #include "Object.h"
+#include "geometry/Geometry.h"
+
+#ifdef USE_MDL
+#include <algorithm>
+#include <cstdlib>
+#include <thread>
+#endif
 
 namespace visrtx {
 
-void buildOptixBVH(std::vector<OptixBuildInput> buildInput,
+bool buildOptixBVH(std::vector<OptixBuildInput> buildInput,
     DeviceBuffer &bvh,
     OptixTraversableHandle &traversable,
     box3 &bounds,
@@ -42,82 +49,133 @@ void buildOptixBVH(std::vector<OptixBuildInput> buildInput,
 {
   traversable = {};
   bounds = {};
-
   if (buildInput.empty()) {
     obj->reportMessage(ANARI_SEVERITY_DEBUG, "skipping BVH build");
-    return;
+    return true;
   }
 
   auto &state = *obj->deviceState();
+  auto &preparationStream = state.preparationStream;
+  const auto stream = preparationStream.stream();
+  auto check = [&](cudaError_t error, const char *operation) {
+    if (error == cudaSuccess)
+      return true;
+    preparationStream.sync(); // Drain queued consumers before scratch is freed.
+    cudaGetLastError();
+    obj->reportMessage(ANARI_SEVERITY_ERROR,
+        "BVH preparation failed during %s: %s",
+        operation,
+        cudaGetErrorString(error));
+    return false;
+  };
+  auto checkOptix = [&](OptixResult result, const char *operation) {
+    if (result == OPTIX_SUCCESS)
+      return true;
+    preparationStream.sync();
+    obj->reportMessage(ANARI_SEVERITY_ERROR,
+        "BVH preparation failed during %s: %s",
+        operation,
+        optixGetErrorName(result));
+    return false;
+  };
+  auto reserve = [&](DeviceBuffer &buffer, size_t bytes) {
+    return check(buffer.tryReserve(bytes), "allocating device storage");
+  };
 
-  // TLAS setup //
+  // Legacy producers include field/isosurface work on the render stream and
+  // authored arrays/instance uploads on the default stream. Previous rendering
+  // must also finish before the existing BVH storage can be reused.
+  if (!check(preparationStream.orderAfterRender(), "previous BVH consumers")
+      || !check(
+          preparationStream.orderAfter(nullptr), "input upload dependency"))
+    return false;
 
-  OptixAccelBuildOptions accelOptions{};
-  accelOptions.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
-  accelOptions.operation = OPTIX_BUILD_OPERATION_BUILD;
+  OptixAccelBuildOptions options{};
+  options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
+  options.operation = OPTIX_BUILD_OPERATION_BUILD;
+  OptixAccelBufferSizes sizes{};
+  if (!checkOptix(optixAccelComputeMemoryUsage(state.optixContext,
+                      &options,
+                      buildInput.data(),
+                      buildInput.size(),
+                      &sizes),
+          "memory requirements"))
+    return false;
 
-  OptixAccelBufferSizes tlasBufferSizes;
-  OPTIX_CHECK_OBJECT(optixAccelComputeMemoryUsage(state.optixContext,
-                         &accelOptions,
-                         buildInput.data(),
-                         buildInput.size(),
-                         &tlasBufferSizes),
-      obj);
+  // Allocate before submitting GPU work. Every earlier build completed, so
+  // no transfer still targets the readback.
+  struct Readback
+  {
+    box3 bounds;
+    uint64_t compactedSize;
+  };
+  cudaError_t readbackError = cudaSuccess;
+  auto *readback = static_cast<Readback *>(
+      preparationStream.readback(sizeof(Readback), readbackError));
+  if (!check(readbackError, "allocating BVH readback"))
+    return false;
 
-  // Prepare compaction //
+  DeviceBuffer compactedSizeBuffer, aabbBuffer, tempBuffer, outputBuffer;
+  if (!reserve(compactedSizeBuffer, sizeof(uint64_t))
+      || !reserve(aabbBuffer, sizeof(box3))
+      || !reserve(tempBuffer, sizes.tempSizeInBytes)
+      || !reserve(outputBuffer, sizes.outputSizeInBytes))
+    return false;
 
-  DeviceBuffer compactedSizeBuffer;
-  compactedSizeBuffer.reserve(sizeof(uint64_t));
+  OptixAccelEmitDesc emit[2]{};
+  emit[0].type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
+  emit[0].result = (CUdeviceptr)compactedSizeBuffer.ptr();
+  emit[1].type = OPTIX_PROPERTY_TYPE_AABBS;
+  emit[1].result = (CUdeviceptr)aabbBuffer.ptr();
+  OptixTraversableHandle built{};
+  if (!checkOptix(optixAccelBuild(state.optixContext,
+                      stream,
+                      &options,
+                      buildInput.data(),
+                      buildInput.size(),
+                      (CUdeviceptr)tempBuffer.ptr(),
+                      tempBuffer.bytes(),
+                      (CUdeviceptr)outputBuffer.ptr(),
+                      outputBuffer.bytes(),
+                      &built,
+                      emit,
+                      2),
+          "build"))
+    return false;
 
-  OptixAccelEmitDesc emitDesc[2];
-  emitDesc[0].type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
-  emitDesc[0].result = (CUdeviceptr)compactedSizeBuffer.ptr();
+  auto &builtBounds = readback->bounds;
+  auto &compactedSize = readback->compactedSize;
+  if (!check(cudaMemcpyAsync(&builtBounds,
+                 aabbBuffer.ptr(),
+                 sizeof(box3),
+                 cudaMemcpyDeviceToHost,
+                 stream),
+          "bounds readback")
+      || !check(cudaMemcpyAsync(&compactedSize,
+                    compactedSizeBuffer.ptr(),
+                    sizeof(compactedSize),
+                    cudaMemcpyDeviceToHost,
+                    stream),
+          "compaction size readback")
+      || !check(preparationStream.sync(), "build completion"))
+    return false;
 
-  DeviceBuffer aabbBuffer;
-  aabbBuffer.reserve(sizeof(box3));
-
-  emitDesc[1].type = OPTIX_PROPERTY_TYPE_AABBS;
-  emitDesc[1].result = (CUdeviceptr)aabbBuffer.ptr();
-
-  // Execute BVH build //
-
-  DeviceBuffer tempBuffer;
-  tempBuffer.reserve(tlasBufferSizes.tempSizeInBytes);
-
-  DeviceBuffer outputBuffer;
-  outputBuffer.reserve(tlasBufferSizes.outputSizeInBytes);
-
-  OPTIX_CHECK_OBJECT(optixAccelBuild(state.optixContext,
-                         state.stream,
-                         &accelOptions,
-                         buildInput.data(),
-                         buildInput.size(),
-                         (CUdeviceptr)tempBuffer.ptr(),
-                         tempBuffer.bytes(),
-                         (CUdeviceptr)outputBuffer.ptr(),
-                         outputBuffer.bytes(),
-                         &traversable,
-                         emitDesc,
-                         2),
-      obj);
-  CUDA_SYNC_CHECK_OBJECT(obj);
-
-  aabbBuffer.download(&bounds);
-
-  // Perform compaction //
-
-  uint64_t compactedSize;
-  compactedSizeBuffer.download(&compactedSize, 1);
-
-  bvh.reserve(compactedSize);
-  OPTIX_CHECK_OBJECT(optixAccelCompact(state.optixContext,
-                         state.stream,
-                         traversable,
+  if (!reserve(bvh, compactedSize)
+      || !checkOptix(optixAccelCompact(state.optixContext,
+                         stream,
+                         built,
                          (CUdeviceptr)bvh.ptr(),
                          bvh.bytes(),
-                         &traversable),
-      obj);
-  CUDA_SYNC_CHECK_OBJECT(obj);
+                         &built),
+          "compaction")
+      || !check(preparationStream.sync(), "compaction completion"))
+    return false;
+
+  // Publication and scratch destruction happen only after this stream's work
+  // completes. Subsequent tracing needs no device-wide barrier.
+  traversable = built;
+  bounds = builtBounds;
+  return true;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -129,6 +187,66 @@ DeviceGlobalState::DeviceGlobalState(ANARIDevice d)
 {}
 
 DeviceGlobalState::~DeviceGlobalState() = default;
+
+cudaError_t DeviceGlobalState::DeviceObjectRegistry::upload(
+    PreparationStream &stream)
+{
+  if (!(samplers.dirty() || geometries.dirty() || materials.dirty()
+          || surfaces.dirty() || lights.dirty() || fields.dirty()
+          || volumes.dirty()))
+    return cudaSuccess;
+  const auto error = stream.upload(
+      samplers, geometries, materials, surfaces, lights, fields, volumes);
+  if (error != cudaSuccess)
+    return error;
+  samplers.markUploaded();
+  geometries.markUploaded();
+  materials.markUploaded();
+  surfaces.markUploaded();
+  lights.markUploaded();
+  fields.markUploaded();
+  volumes.markUploaded();
+  return cudaSuccess;
+}
+
+#ifdef USE_MDL
+namespace {
+
+// MDL policy, not executor policy. Eight is a conservative default resource
+// limit, not a measured scaling ceiling. The runtime environment overrides it;
+// a hard ceiling protects against accidentally requesting thousands of threads.
+std::size_t mdlCompileWorkerCount()
+{
+  constexpr std::size_t maxDefaultWorkers = 8;
+  constexpr std::size_t maxWorkers = 256;
+  if (const char *env = std::getenv("VISRTX_MDL_COMPILE_THREADS")) {
+    char *end = nullptr;
+    const long value = std::strtol(env, &end, 10);
+    if (end != env && value >= 1)
+      return std::clamp<std::size_t>(
+          static_cast<std::size_t>(value), 1, maxWorkers);
+  }
+  return std::clamp<std::size_t>(
+      std::thread::hardware_concurrency(), 1, maxDefaultWorkers);
+}
+
+} // namespace
+
+DeviceGlobalState::MDL::MDL(DeviceGlobalState *deviceState)
+    : core(new mdl::Logger(deviceState)),
+      materialRegistry(&core),
+      samplerRegistry(&core, deviceState),
+      coordinator(mdlCompileWorkerCount())
+{}
+
+DeviceGlobalState::MDL::MDL(
+    DeviceGlobalState *deviceState, mi::neuraylib::INeuray *neuray)
+    : core(neuray),
+      materialRegistry(&core),
+      samplerRegistry(&core, deviceState),
+      coordinator(mdlCompileWorkerCount())
+{}
+#endif
 
 } // namespace visrtx
 

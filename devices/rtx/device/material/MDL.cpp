@@ -61,15 +61,30 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 using namespace std::string_view_literals;
 
 namespace visrtx {
 
 namespace {
+
+constexpr auto SCENE_DATA_PREFIX = "sceneData."sv;
+
+// Collect worker failures as empty results so finalize can use the fallback.
+mdl::MaterialRegistry::AcquiredMaterial collectAcquire(
+    std::future<mdl::MaterialRegistry::AcquiredMaterial> &future)
+{
+  try {
+    return future.get();
+  } catch (...) {
+    return {};
+  }
+}
 
 // Value source that folds the emission IR against this material instance's live
 // arguments and bound samplers. Keyed by class-compilation argument name, which
@@ -125,30 +140,102 @@ MDL::MDL(DeviceGlobalState *d) : Material(d) {}
 
 MDL::~MDL()
 {
-  // Release the registry slot syncSource acquired: the source-SWITCH path
-  // releases the previous slot itself and reassigns m_uuid, so releasing the
-  // CURRENT uuid here is exact — no double release. Dropping a slot to zero
-  // refs bumps the registry timestamp, so a surviving renderer rebuilds its
-  // pipeline (leak-free since the releasePipeline fix).
-  if (m_uuid != libmdl::Uuid{})
-    deviceState()->mdl->materialRegistry.releaseMaterial(m_uuid);
+  discardPendingAcquire();
+  if (!m_acquiredSourceKey.empty()) {
+    auto &mdl = *deviceState()->mdl;
+    mdl.coordinator.invokeSerial(
+        [&] { mdl.materialRegistry.releaseMaterial(m_acquiredSourceKey); });
+  }
   clearSamplers();
+}
+
+// Prefetch acquires a source reference even if finalize never adopts it.
+void MDL::discardPendingAcquire()
+{
+  if (m_pendingAcquire.valid()) {
+    auto stale = collectAcquire(m_pendingAcquire);
+    if (!stale.sourceKey.empty()) {
+      auto &mdl = *deviceState()->mdl;
+      mdl.coordinator.invokeSerial(
+          [&] { mdl.materialRegistry.releaseMaterial(stale.sourceKey); });
+    }
+  }
+  m_pendingAcquireKey.clear();
 }
 
 void MDL::clearSamplers()
 {
   auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
-  for (auto &samplerDesc : m_samplers) {
-    if (!samplerDesc.sampler)
-      continue;
-    if (samplerDesc.isFromRegistry) {
-      samplerRegistry.releaseSampler(samplerDesc.sampler);
-    } else {
-      samplerDesc.sampler->refDec(helium::INTERNAL);
+  for (auto *samplers : {&m_samplers, &m_volumeSamplers}) {
+    for (auto &samplerDesc : *samplers) {
+      if (!samplerDesc.sampler)
+        continue;
+      if (samplerDesc.isFromRegistry)
+        samplerRegistry.releaseSampler(samplerDesc.sampler);
+      else
+        samplerDesc.sampler->refDec(helium::INTERNAL);
     }
+    samplers->clear();
+  }
+}
+
+namespace {
+// A collision-free key for a resolved (sourceType, source, materialName) triple
+// so finalize can tell whether the prefetch it started still matches.
+std::string sourceKey(const std::string &sourceType,
+    const std::string &source,
+    const std::optional<std::string> &materialName)
+{
+  return sourceType + '\x1e' + source + '\x1e'
+      + materialName.value_or(std::string("\x1f"));
+}
+} // namespace
+
+void MDL::beginAsyncAcquire()
+{
+  discardPendingAcquire();
+
+  auto sourceType = getParamString("sourceType", "module");
+  auto source = getParamString("source", "::visrtx::default::diffuseWhite");
+  std::optional<std::string> materialName;
+  if (hasParam("materialName"))
+    materialName = getParamString("materialName", "main");
+  if (m_sourceHandoff) {
+    sourceType = m_sourceHandoff->sourceType;
+    source = m_sourceHandoff->source;
+    materialName = m_sourceHandoff->materialName;
   }
 
-  m_samplers.clear();
+  // Unchanged source: syncSource() early-outs, so there is nothing to prefetch.
+  if (source == m_source && sourceType == m_sourceType
+      && materialName == m_materialName)
+    return;
+
+  const bool isMdle = libmdl::endsWith(source, ".mdle");
+  auto &mdl = *deviceState()->mdl;
+
+  // Only the common code/module paths prefetch. MDLE and error paths submit
+  // to the same pool in syncSource(), where the commit thread waits for them.
+  if (sourceType == "code" && (hasParam("source") || m_sourceHandoff)) {
+    m_pendingAcquire = mdl.materialRegistry.acquireMaterialAsync(
+        mdl.coordinator, source, materialName.value_or("main"), true);
+    m_pendingAcquireKey = sourceKey(sourceType, source, materialName);
+  } else if (sourceType == "module" && !isMdle) {
+    std::string moduleName;
+    std::string material;
+    if (materialName) {
+      moduleName = libmdl::normalizeModuleName(source);
+      material = *materialName;
+    } else {
+      std::tie(moduleName, material) =
+          libmdl::parseMaterialSourceName(source, &mdl.core);
+    }
+    if (!moduleName.empty() && !material.empty()) {
+      m_pendingAcquire = mdl.materialRegistry.acquireMaterialAsync(
+          mdl.coordinator, moduleName, material, false);
+      m_pendingAcquireKey = sourceKey(sourceType, source, materialName);
+    }
+  }
 }
 
 void MDL::commitParameters()
@@ -157,14 +244,23 @@ void MDL::commitParameters()
   for (auto param = params_begin(); param != params_end(); ++param) {
     m_parameterMap[param->first] = param->second;
   }
+  for (const auto &[name, value] : m_parameterOverrides)
+    m_parameterMap[name] = value;
   Material::commitParameters();
+
+  // Start compiling now so a whole flush of materials compiles in parallel;
+  // finalize() collects the result.
+  beginAsyncAcquire();
 }
 
 void MDL::finalize()
 {
   syncSource();
   syncImplementationIndex();
+  validateArgumentNames();
   syncParameters();
+  syncVolumeParameters();
+  syncSceneData();
 
   if (m_argumentBlockInstance.has_value()) {
     if (const auto &argBlockData =
@@ -185,8 +281,9 @@ void MDL::finalize()
   // pdf and the deposit double-counts. The light-set refresh follows (not in
   // commitParameters, where the flag would be stale on the commit that first
   // introduces or removes emission).
-  const libmdl::EmissionIR emissionIR =
-      deviceState()->mdl->materialRegistry.getEmissionIR(m_uuid);
+  auto &mdlState = *deviceState()->mdl;
+  const libmdl::EmissionIR emissionIR = mdlState.coordinator.invokeSerial(
+      [&] { return mdlState.materialRegistry.getEmissionIR(m_uuid); });
   MDLValueSource values;
   values.argBlock =
       m_argumentBlockInstance ? &*m_argumentBlockInstance : nullptr;
@@ -199,6 +296,151 @@ void MDL::finalize()
   Material::finalize();
 
   refreshEmissionLightSet();
+}
+
+// Texture IDs can also occur inside a captured array or struct.
+static void collectTextureOffsets(
+    const mi::neuraylib::ITarget_value_layout &layout,
+    mi::neuraylib::Target_value_layout_state state,
+    std::vector<size_t> &offsets)
+{
+  for (mi::Size i = 0; i < layout.get_num_elements(state); ++i) {
+    auto child = layout.get_nested_state(i, state);
+    mi::neuraylib::IValue::Kind kind;
+    mi::Size size;
+    const auto offset = layout.get_layout(kind, size, child);
+    if (kind == mi::neuraylib::IValue::VK_TEXTURE)
+      offsets.push_back(offset);
+    else if (kind == mi::neuraylib::IValue::VK_ARRAY
+        || kind == mi::neuraylib::IValue::VK_STRUCT)
+      collectTextureOffsets(layout, child, offsets);
+  }
+}
+
+void MDL::prepareVolume()
+{
+  // RegisteredObject queues a constructor-time flush. It can acquire the
+  // default surface, but has no application commit snapshot for the volume.
+  if (!lastCommitted() || !m_volumePending)
+    return;
+  auto &mdl = *deviceState()->mdl;
+  auto binding = mdl.coordinator.invokeSerial([&] {
+    return mdl.materialRegistry.ensureVolume(
+        m_acquiredSourceKey, mdl.coordinator);
+  });
+  m_volumePending = false;
+  m_volumeError = binding.error;
+  if (!binding.arguments)
+    return;
+  m_volumeEmission = std::move(binding.emission);
+  m_volumeSceneData = std::move(binding.strings);
+  m_volumeArgumentBlockInstance = mdl.coordinator.invokeSerial([&] {
+    return mdl.materialRegistry.createArgumentBlock(*binding.arguments);
+  });
+  acquireDefaults(*binding.arguments, m_volumeSamplers);
+  const auto &args = *binding.arguments;
+  if (args.m_argumentBlockLayout.is_valid_interface())
+    collectTextureOffsets(
+        *args.m_argumentBlockLayout.get(), {}, m_volumeTextureOffsets);
+  for (const auto &texture : args.m_defaultAndBodyTextureDescriptors) {
+    const uint32_t id = texture.knownIndex + 1;
+    if (id < args.m_targetCode->get_texture_count()
+        && args.m_targetCode->get_texture_is_body_resource(id))
+      m_volumeBodyTextureIds.push_back(id);
+  }
+  syncVolumeParameters();
+  upload();
+}
+
+void MDL::syncVolumeParameters()
+{
+  syncParameters(true);
+  while (!m_volumeSamplers.empty() && m_volumeSamplers.back().free())
+    m_volumeSamplers.pop_back();
+  m_volumeTextureSlots.clear();
+  if (!m_volumeArgumentBlockInstance) {
+    m_volumeArgBlockBuffer.reset();
+    return;
+  }
+
+  // Reserve IDs baked into the generated code. Captured IDs are relocatable:
+  // pack only the resources referenced by the live argument block, leaving
+  // the CPU defaults in their original slots for the next reset.
+  std::map<Sampler *, uint32_t> assigned;
+  for (auto id : m_volumeBodyTextureIds) {
+    if (m_volumeTextureSlots.size() < id)
+      m_volumeTextureSlots.resize(id);
+    m_volumeTextureSlots[id - 1] = id;
+    assigned.emplace(m_volumeSamplers[id - 1].sampler, id);
+  }
+  const auto bytes = m_volumeArgumentBlockInstance->getArgumentBlockData();
+  if (bytes.empty()) {
+    m_volumeArgBlockBuffer.reset();
+    return;
+  }
+  if (m_volumeTextureOffsets.empty()) {
+    m_volumeArgBlockBuffer.upload(bytes.data(), bytes.size());
+    return;
+  }
+  std::vector<std::byte> packed(bytes.begin(), bytes.end());
+  size_t next = 0;
+  for (auto offset : m_volumeTextureOffsets) {
+    uint32_t id;
+    std::memcpy(&id, packed.data() + offset, sizeof(id));
+    if (!id)
+      continue;
+    auto *sampler = m_volumeSamplers[id - 1].sampler;
+    uint32_t gpuId = 0;
+    if (sampler) {
+      auto [entry, inserted] = assigned.emplace(sampler, 0);
+      if (inserted) {
+        while (next < m_volumeTextureSlots.size() && m_volumeTextureSlots[next])
+          ++next;
+        if (next == m_volumeTextureSlots.size())
+          m_volumeTextureSlots.push_back(id);
+        else
+          m_volumeTextureSlots[next] = id;
+        entry->second = ++next;
+      }
+      gpuId = entry->second;
+    }
+    std::memcpy(packed.data() + offset, &gpuId, sizeof(gpuId));
+  }
+  m_volumeArgBlockBuffer.upload(packed);
+}
+
+bool MDL::volumeMayEmit() const
+{
+  if (m_volumeEmission.constantZero)
+    return false;
+  if (!m_volumeEmission.argument.empty() && m_volumeArgumentBlockInstance) {
+    const auto c = m_volumeArgumentBlockInstance->getFloat3Value(
+        m_volumeEmission.argument);
+    if (c && (*c)[0] == 0.f && (*c)[1] == 0.f && (*c)[2] == 0.f)
+      return false;
+  }
+  return true;
+}
+
+uint32_t MDL::volumeFieldId(std::string_view name) const
+{
+  return m_volumeSceneData.find(name).value_or(~0u);
+}
+
+const char *MDL::volumeError() const
+{
+  if (!m_volumeError.empty())
+    return m_volumeError.c_str();
+  // A material with no successful acquire has no compiler error cached here.
+  // An empty argument *block* is valid; an absent instance is not.
+  if (m_implementationIndex
+          == mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX
+      || !m_volumeArgumentBlockInstance)
+    return "MDL volume binding not prepared";
+  if (m_volumeTextureSlots.size()
+      > std::extent_v<decltype(MaterialGPUData::MDL::volumeSamplers)>)
+    return "too many MDL volume texture resources";
+  return nullptr;
 }
 
 bool MDL::emissionIsSampleable() const
@@ -239,26 +481,58 @@ void MDL::syncSource()
 
   // A change to any selection input triggers a full material reload.
   if (source == m_source && sourceType == m_sourceType
-      && materialName == m_materialName)
+      && materialName == m_materialName) {
+    discardPendingAcquire();
     return;
+  }
 
   auto &materialRegistry = deviceState()->mdl->materialRegistry;
-  auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
+  auto &coordinator = deviceState()->mdl->coordinator;
 
-  auto uuid = libmdl::Uuid{};
-  auto argumentBlockDescriptor = libmdl::ArgumentBlockDescriptor{};
+  mdl::MaterialRegistry::AcquiredMaterial acquired;
+
+  // Even non-prefetched requests use the pool: compiling on the coordinator
+  // would bypass VISRTX_MDL_COMPILE_THREADS=1. Wait on this commit thread,
+  // never on the coordinator that workers need for their bookkeeping.
+  auto acquire = [&](const std::string &moduleOrSource,
+                     const std::string &material,
+                     bool fromCode = false) {
+    auto future = materialRegistry.acquireMaterialAsync(
+        coordinator, moduleOrSource, material, fromCode);
+    return collectAcquire(future);
+  };
 
   const bool isMdle = libmdl::endsWith(source, ".mdle");
 
-  if (sourceType == "code") {
+  // Consume the compile started in commitParameters when it still matches this
+  // resolved source; otherwise release its slot so a superseded prefetch never
+  // leaks, and fall through to a synchronous acquire.
+  const auto key = sourceKey(sourceType, source, materialName);
+  bool resolvedFromPrefetch = false;
+  if (m_pendingAcquire.valid()) {
+    if (m_pendingAcquireKey == key) {
+      acquired = collectAcquire(m_pendingAcquire);
+      resolvedFromPrefetch = true;
+      if (acquired.uuid == libmdl::Uuid{})
+        reportMessage(ANARI_SEVERITY_ERROR,
+            "MDL::syncSource(): async compile failed for '%s'",
+            source.c_str());
+    } else {
+      discardPendingAcquire();
+    }
+    m_pendingAcquire = {};
+    m_pendingAcquireKey.clear();
+  }
+
+  if (resolvedFromPrefetch) {
+    // Already have the acquired material from the worker.
+  } else if (sourceType == "code") {
     if (!hasParam("source") && !m_sourceHandoff) {
       reportMessage(ANARI_SEVERITY_ERROR,
           "MDL::syncSource(): sourceType 'code' requires a 'source' parameter");
     } else {
-      std::tie(uuid, argumentBlockDescriptor) =
-          materialRegistry.acquireMaterialFromCode(
-              source, materialName.value_or("main"));
-      if (uuid == libmdl::Uuid{})
+      acquired = acquire(source, materialName.value_or("main"), true);
+      if (acquired.uuid == libmdl::Uuid{})
         reportMessage(ANARI_SEVERITY_ERROR,
             "MDL::syncSource(): failed to compile inline 'code' material");
     }
@@ -274,9 +548,8 @@ void MDL::syncSource()
           "MDL::syncSource(): MDLE modules only expose 'main', got materialName '%s'",
           materialName->c_str());
     } else {
-      std::tie(uuid, argumentBlockDescriptor) =
-          materialRegistry.acquireMaterial(source, "main");
-      if (uuid == libmdl::Uuid{})
+      acquired = acquire(source, "main");
+      if (acquired.uuid == libmdl::Uuid{})
         reportMessage(ANARI_SEVERITY_ERROR,
             "MDL::syncSource(): failed to acquire MDLE material '%s'",
             source.c_str());
@@ -296,9 +569,8 @@ void MDL::syncSource()
           "MDL::syncSource(): could not parse material source name '%s'",
           source.c_str());
     } else {
-      std::tie(uuid, argumentBlockDescriptor) =
-          materialRegistry.acquireMaterial(moduleName, material);
-      if (uuid == libmdl::Uuid{})
+      acquired = acquire(moduleName, material);
+      if (acquired.uuid == libmdl::Uuid{})
         reportMessage(ANARI_SEVERITY_ERROR,
             "MDL::syncSource(): failed to acquire material '%s'",
             source.c_str());
@@ -309,14 +581,14 @@ void MDL::syncSource()
         sourceType.c_str());
   }
 
+  const bool sourceFailed = acquired.uuid == libmdl::Uuid{};
   // Any failure path falls back to the default material so a committed MDL
   // material always ends up with a valid argument block.
-  m_sourceFailed = uuid == libmdl::Uuid{};
-  if (uuid == libmdl::Uuid{}) {
+  m_sourceFailed = sourceFailed;
+  if (sourceFailed) {
     reportMessage(ANARI_SEVERITY_WARNING,
         "MDL::syncSource(): falling back to ::visrtx::default::diffuseWhite");
-    std::tie(uuid, argumentBlockDescriptor) =
-        materialRegistry.acquireMaterial("::visrtx::default", "diffuseWhite");
+    acquired = acquire("::visrtx::default", "diffuseWhite");
   }
 
   // Record the requested values on every path: an identical re-commit is then a
@@ -325,70 +597,100 @@ void MDL::syncSource()
   m_sourceType = sourceType;
   m_materialName = materialName;
 
-  if (uuid == libmdl::Uuid{}) {
-    // Even the fallback failed; keep the previous argument block (if any).
+  if (acquired.uuid == libmdl::Uuid{}) {
+    // Even the fallback failed; keep the previous descriptors and arguments.
     reportMessage(ANARI_SEVERITY_ERROR,
         "MDL::syncSource(): failed to acquire fallback material");
     return;
   }
 
-  // We have successfully loaded a material, release the previous one and
-  // use it instead. Reassign m_uuid immediately after the release so the
-  // destructor's "release exactly the current uuid" invariant never sees a
-  // released-but-still-assigned window.
-  if (m_uuid != libmdl::Uuid{}) {
-    materialRegistry.releaseMaterial(m_uuid);
-  }
-  m_uuid = uuid;
-  m_argumentBlockInstance =
-      materialRegistry.createArgumentBlock(argumentBlockDescriptor);
+  // The fallback has its own key, independent of the failed request above.
+  if (!m_acquiredSourceKey.empty())
+    coordinator.invokeSerial(
+        [&] { materialRegistry.releaseMaterial(m_acquiredSourceKey); });
+  m_acquiredSourceKey = std::move(acquired.sourceKey);
+  m_uuid = acquired.uuid;
+  m_argumentBlockInstance = coordinator.invokeSerial(
+      [&] { return materialRegistry.createArgumentBlock(acquired.arguments); });
+  m_diffuseReflectionOnly = acquired.diffuseReflectionOnly;
+  m_volumePending = !sourceFailed;
+  m_volumeError = sourceFailed ? "invalid MDL material source" : "";
+  m_volumeSceneData = {};
+  m_volumeArgumentBlockInstance.reset();
+  m_volumeBodyTextureIds.clear();
+  m_volumeTextureOffsets.clear();
+  m_sceneDataInstance.emplace(acquired.sceneData);
+  // A fresh instance may be entirely unbound and report no CPU-table change.
+  // Discard the previous source's GPU table so the initial upload still runs.
+  m_sceneDataBuffer.reset();
 
   clearSamplers();
 
-  for (auto textureDesc :
-      argumentBlockDescriptor.m_defaultAndBodyTextureDescriptors) {
+  // Decode this material's texture files in parallel (one material can
+  // reference many) before creating the samplers serially below.
+  acquireDefaults(acquired.arguments, m_samplers);
+}
+
+void MDL::acquireDefaults(const libmdl::ArgumentBlockDescriptor &arguments,
+    std::vector<SamplerDesc> &samplers)
+{
+  auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
+  auto &coordinator = deviceState()->mdl->coordinator;
+  samplerRegistry.stageDecodeBatch(
+      coordinator, arguments.m_defaultAndBodyTextureDescriptors);
+  for (auto textureDesc : arguments.m_defaultAndBodyTextureDescriptors) {
     auto sampler = samplerRegistry.acquireSampler(textureDesc);
     if (!sampler) {
       reportMessage(ANARI_SEVERITY_WARNING,
           "Failed to acquire default texture '%s' for material %s",
           textureDesc.url.c_str(),
-          source.c_str());
-      continue;
+          m_source.c_str());
     }
     auto index = textureDesc.knownIndex;
-    if (m_samplers.size() <= index) {
-      m_samplers.resize(index + 1);
-    }
-    m_samplers[textureDesc.knownIndex] = {sampler, textureDesc.url, true};
+    if (samplers.size() <= index)
+      samplers.resize(index + 1);
+    samplers[index] = {sampler, textureDesc.url, true, true};
   }
 }
 
-void MDL::syncParameters()
+void MDL::validateArgumentNames()
 {
-  if (m_argumentBlockInstance.has_value()) {
-    auto &argumentBlockInstance = *m_argumentBlockInstance;
-    for (auto param = params_begin(); param != params_end(); ++param) {
-      const auto &name = param->first;
-      if (name == "source"sv || name == "sourceType"sv
-          || name == "materialName"sv) {
-        // Skip these control parameters, they are not part of the argument
-        // block
-        continue;
-      }
-
-      if (libmdl::endsWith(name, ".colorspace"sv)) {
-        // Skip colorspace parameters, they are meta parameters for textures
-        continue;
-      }
-
-      if (argumentBlockInstance.hasArgument(name) == 0) {
-        reportMessage(ANARI_SEVERITY_WARNING,
-            "%s is not a valid parameter for an MDL material %s",
-            name.c_str(),
-            m_source.c_str());
-      }
+  // Parameter names belong to the compiled material, not to each target.
+  if (!m_argumentBlockInstance)
+    return;
+  for (auto param = params_begin(); param != params_end(); ++param) {
+    const auto &name = param->first;
+    if (name == "source"sv || name == "sourceType"sv
+        || name == "materialName"sv) {
+      // Skip these control parameters, they are not part of the argument
+      // block
+      continue;
     }
 
+    if (name.rfind(SCENE_DATA_PREFIX, 0) == 0)
+      continue;
+
+    if (libmdl::endsWith(name, ".colorspace"sv)) {
+      // Skip colorspace parameters, they are meta parameters for textures
+      continue;
+    }
+
+    if (!m_argumentBlockInstance->hasArgument(name)) {
+      reportMessage(ANARI_SEVERITY_WARNING,
+          "%s is not a valid parameter for an MDL material %s",
+          name.c_str(),
+          m_source.c_str());
+    }
+  }
+}
+
+void MDL::syncParameters(bool volume)
+{
+  auto &samplers = volume ? m_volumeSamplers : m_samplers;
+  auto &instance =
+      volume ? m_volumeArgumentBlockInstance : m_argumentBlockInstance;
+  if (instance.has_value()) {
+    auto &argumentBlockInstance = *instance;
     for (auto &&[name, type] : argumentBlockInstance.enumerateArguments()) {
       auto sourceParamAny = m_parameterMap.find(name) != m_parameterMap.end()
           ? m_parameterMap[name]
@@ -400,10 +702,11 @@ void MDL::syncParameters()
 
         // Handle the texture case where we might have resources to cleanup
         if (type == libmdl::ArgumentBlockDescriptor::ArgumentType::Texture) {
-          if (auto it = find_if(begin(m_samplers),
-                  end(m_samplers),
-                  [name = name](auto &p) { return p.name == name; });
-              it != end(m_samplers)) {
+          if (auto it = find_if(begin(samplers),
+                  end(samplers),
+                  [name = name](
+                      auto &p) { return !p.fixedIndex && p.name == name; });
+              it != end(samplers)) {
             if (it->sampler) {
               if (it->isFromRegistry) {
                 auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
@@ -527,37 +830,30 @@ void MDL::syncParameters()
         }
         }
 
-        if (sampler) {
-          // Find a valid slot for out sampler.
-          // Check if this input if already bound and then release it
-          auto it = std::find_if(begin(m_samplers),
-              end(m_samplers),
-              [&paramName = name](
-                  const SamplerDesc &desc) { return desc.name == paramName; });
-          if (it != end(m_samplers)) {
-            // Found, release
-            if (it->sampler) {
-              if (it->isFromRegistry) {
-                samplerRegistry.releaseSampler(it->sampler);
-              } else {
-                it->sampler->refDec(helium::INTERNAL);
-              }
-            }
-          } else {
-            // Search for a free slot to reuse
-            it = std::find(begin(m_samplers), end(m_samplers), SamplerDesc{});
-          }
-
-          if (it == end(m_samplers)) {
-            it = m_samplers.insert(it, {sampler, name, samplerIsFromRegistry});
-          } else {
-            *it = {sampler, name, samplerIsFromRegistry};
-          }
-
-          int index = distance(std::begin(m_samplers), it);
-          argumentBlockInstance.setValue(
-              name, index + 1); // MDL starts counting at 1, 0 being invalid.
+        auto it = std::find_if(begin(samplers),
+            end(samplers),
+            [&paramName = name](const SamplerDesc &desc) {
+              return !desc.fixedIndex && desc.name == paramName;
+            });
+        if (it != end(samplers)) {
+          if (it->isFromRegistry)
+            samplerRegistry.releaseSampler(it->sampler);
+          else
+            it->sampler->refDec(helium::INTERNAL);
+          *it = {};
         }
+        if (!sampler) {
+          argumentBlockInstance.setValue(name, 0); // MDL invalid texture ID
+          break;
+        }
+        if (it == end(samplers))
+          it = std::find_if(begin(samplers), end(samplers), [](const auto &s) {
+            return s.free();
+          });
+        if (it == end(samplers))
+          it = samplers.emplace(it);
+        *it = {sampler, name, samplerIsFromRegistry};
+        argumentBlockInstance.setValue(name, int(it - samplers.begin()) + 1);
         break;
       }
       default: {
@@ -573,9 +869,34 @@ void MDL::syncParameters()
 
 void MDL::syncImplementationIndex()
 {
-  m_implementationIndex =
-      deviceState()->mdl->materialRegistry.getMaterialImplementationIndex(
-          m_uuid);
+  auto &mdl = *deviceState()->mdl;
+  m_implementationIndex = mdl.coordinator.invokeSerial([&] {
+    return mdl.materialRegistry.getMaterialImplementationIndex(m_uuid);
+  });
+}
+
+void MDL::syncSceneData()
+{
+  if (!m_sceneDataInstance) {
+    m_sceneDataBuffer.reset();
+    return;
+  }
+
+  std::vector<mdl::SceneDataInstance::NamedBinding> bindings;
+  for (auto param = params_begin(); param != params_end(); ++param) {
+    const auto &[name, value] = *param;
+    if (name.rfind(SCENE_DATA_PREFIX, 0) != 0 || value.type() != ANARI_STRING)
+      continue;
+    bindings.push_back({name.substr(SCENE_DATA_PREFIX.size()),
+        attributeFromString(value.getString())});
+  }
+
+  const bool changed = m_sceneDataInstance->update(bindings);
+  const auto data = m_sceneDataInstance->data();
+  if (data.empty())
+    m_sceneDataBuffer.reset();
+  else if (changed || m_sceneDataBuffer.bytes() == 0)
+    m_sceneDataBuffer.upload(data.data(), data.size_bytes());
 }
 
 MaterialGPUData MDL::gpuData() const
@@ -589,9 +910,22 @@ MaterialGPUData MDL::gpuData() const
   retval.callableBaseIndex = m_implementationIndex
           == mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX
       ? ~0u
-      : uint32_t(SbtCallableEntryPoints::Last)
-          + m_implementationIndex * uint32_t(SurfaceShaderEntryPoints::Count);
+      : mdlSurfaceCallableIndex(uint32_t(m_implementationIndex),
+            SurfaceShaderEntryPoints::Initialize);
 
+  retval.matchedMdlDiffuse =
+      m_diffuseReflectionOnly && retval.callableBaseIndex != ~0u;
+  retval.materialData.mdl.implementationIndex = m_implementationIndex
+          == mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX
+      ? ~0u
+      : uint32_t(m_implementationIndex);
+  retval.materialData.mdl.volumeArgBlock =
+      m_volumeArgBlockBuffer.ptrAs<const char>();
+  retval.materialData.mdl.sceneData =
+      m_sceneDataBuffer.ptrAs<const MDLSceneDataBinding>();
+  retval.materialData.mdl.numSceneData = m_sceneDataInstance
+      ? static_cast<uint32_t>(m_sceneDataInstance->data().size())
+      : 0;
   if (m_argumentBlockInstance.has_value()) {
     retval.materialData.mdl.numSamplers =
         std::min(std::size(retval.materialData.mdl.samplers), size(m_samplers));
@@ -600,7 +934,7 @@ MaterialGPUData MDL::gpuData() const
         std::end(retval.materialData.mdl.samplers),
         DeviceObjectIndex(~0));
     std::transform(cbegin(m_samplers),
-        cend(m_samplers),
+        cbegin(m_samplers) + retval.materialData.mdl.numSamplers,
         std::begin(retval.materialData.mdl.samplers),
         [](const auto &v) {
           return v.sampler ? v.sampler->index() : DeviceObjectIndex(~0);
@@ -611,6 +945,21 @@ MaterialGPUData MDL::gpuData() const
         : nullptr;
   }
 
+  auto &md = retval.materialData.mdl;
+  md.numVolumeSamplers =
+      size(m_volumeTextureSlots) <= std::size(md.volumeSamplers)
+      ? size(m_volumeTextureSlots)
+      : 0;
+  std::fill(std::begin(md.volumeSamplers),
+      std::end(md.volumeSamplers),
+      DeviceObjectIndex(~0));
+  std::transform(cbegin(m_volumeTextureSlots),
+      cbegin(m_volumeTextureSlots) + md.numVolumeSamplers,
+      std::begin(md.volumeSamplers),
+      [&](uint32_t id) {
+        auto *sampler = id ? m_volumeSamplers[id - 1].sampler : nullptr;
+        return sampler ? sampler->index() : DeviceObjectIndex(~0);
+      });
   return retval;
 }
 

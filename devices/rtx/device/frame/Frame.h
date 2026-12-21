@@ -94,12 +94,12 @@ struct Frame : public helium::BaseFrame, public DeviceObject<FrameGPUData>
 
   //// Data ////
 
-  float m_invFrameID{1.f};
   int m_perPixelBytes{1};
   bool m_denoise{false};
   bool m_denoiseUsingAlbedo{false};
   bool m_denoiseUsingNormal{false};
   bool m_nextFrameReset{true};
+  bool m_mdlAnimationTimeChanged{false};
   bool m_frameMappedOnce{false}; // NOTE(jda) - for instrumented events
 
   bool m_manualAccumulationRestart{false};
@@ -143,14 +143,13 @@ struct Frame : public helium::BaseFrame, public DeviceObject<FrameGPUData>
   cudaEvent_t m_eventStart;
   cudaEvent_t m_eventEnd;
 
-  float m_duration{0.f};
+  bool m_hasFrameDuration{false};
 
   bool m_frameChanged{false};
   helium::TimeStamp m_cameraLastChanged{0};
   helium::TimeStamp m_rendererLastChanged{0};
   helium::TimeStamp m_worldLastChanged{0};
   helium::TimeStamp m_lastCommitFlushOccured{0};
-  helium::TimeStamp m_lastUploadFlushOccured{0};
 
   Denoiser m_denoiser;
 

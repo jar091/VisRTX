@@ -33,6 +33,7 @@
 
 #include "Geometry.h"
 #include "array/Array1D.h"
+#include "utility/DeviceBuffer.h"
 
 namespace visrtx {
 
@@ -42,7 +43,6 @@ struct Quad : public Geometry
   ~Quad() override;
 
   void commitParameters() override;
-  void finalize() override;
   bool isValid() const override;
 
   void populateBuildInput(OptixBuildInput &) const override;
@@ -50,15 +50,21 @@ struct Quad : public Geometry
   int optixGeometryType() const override;
 
  private:
+  bool prepare() override;
   GeometryGPUData gpuData() const override;
-  void generateIndices();
+  bool generateIndices();
 
-  HostDeviceArray<uvec3> m_indices;
+  DeviceBuffer m_indices;
+  size_t m_numTriangles{0};
 
   helium::ChangeObserverPtr<Array1D> m_index;
   helium::ChangeObserverPtr<Array1D> m_vertex;
   helium::IntrusivePtr<Array1D> m_vertexNormal;
+  helium::IntrusivePtr<Array1D> m_vertexTangent;
   GeometryAttributes m_vertexAttributes;
+
+  // Staging for authored float3 tangents; float4 arrays are read directly.
+  DeviceBuffer m_vertexTangentFinalized;
 
   CUdeviceptr m_vertexBufferPtr{};
 

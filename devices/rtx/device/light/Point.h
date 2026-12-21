@@ -41,6 +41,12 @@ struct Point : public Light
 
   void commitParameters() override;
 
+  // A point light with radius > 0 is a sphere AREA light, so it gets a proxy
+  // like quad and ring. With radius == 0 it is a true delta light: no extent,
+  // nothing to see, no proxy.
+  bool hasAreaProxy() const override;
+  box3 areaProxyBounds(const mat4 &xfm) const override;
+
  private:
   LightGPUData gpuData() const override;
 

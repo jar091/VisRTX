@@ -33,8 +33,10 @@
 
 #include "cameraCreateRay.h"
 #include "gpu/gpu_debug.h"
+#include "gpu/owenSobol.h"
 #include "gpu_objects.h"
 #include "gpu_tonemap.h"
+#include "samplingMath.h"
 #include "shadingState.h"
 // optix
 #include <optix_device.h>
@@ -141,12 +143,6 @@ VISRTX_DEVICE void accumulateNormal(T &a, const T &b, float interp)
   accumulateValue(a, b, interp);
 }
 
-// Rec.709 luminance.
-VISRTX_DEVICE float luminance(const vec3 &c)
-{
-  return glm::dot(c, vec3(0.2126f, 0.7152f, 0.0722f));
-}
-
 namespace detail {
 
 VISRTX_DEVICE void packPointer(void *ptr, uint32_t &i0, uint32_t &i1)
@@ -215,31 +211,6 @@ VISRTX_DEVICE vec3 randomDir(RandState &rs, const vec3 &normal)
 {
   const auto dir = randomDir(rs);
   return dot(dir, normal) > 0.f ? dir : -dir;
-}
-
-VISRTX_DEVICE mat3 computeOrthonormalBasis(const vec3 &normal)
-{
-  // https://graphics.pixar.com/library/OrthonormalB/paper.pdf
-  auto sign = normal.z >= 0.0f ? 1.0f : -1.0f;
-  auto a = -1.0f / (sign + normal.z);
-  auto b = normal.x * normal.y * a;
-  auto u =
-      vec3(1.0f + sign * normal.x * normal.x * a, sign * b, -sign * normal.x);
-  auto v = vec3(b, sign + normal.y * normal.y * a, -normal.y);
-
-  return mat3(u, v, normal);
-}
-
-// Cosine-weighted hemisphere sample (Malley's method); pdf = cos(theta)/pi.
-VISRTX_DEVICE vec3 sampleHemisphere(RandState &rs, const vec3 &normal)
-{
-  const float u1 = pcg_uniform(&rs);
-  const float u2 = pcg_uniform(&rs);
-  const float r = sqrtf(u1);
-  const float z = sqrtf(fmaxf(0.f, 1.f - r * r));
-  const float phi = kTwoPi * u2;
-  const vec3 sample(r * cosf(phi), r * sinf(phi), z);
-  return computeOrthonormalBasis(normal) * sample;
 }
 
 VISRTX_DEVICE vec3 sampleUnitSphere(RandState &rs, const vec3 &normal)
@@ -406,7 +377,7 @@ VISRTX_DEVICE bool getEnvironmentLight(const FrameGPUData &fd,
   for (size_t i = 0; i < fd.world.numHdriLightInstances; i++) {
     const auto &hdriLight = fd.world.hdriLightInstances[i];
     const auto &light = fd.registry.lights[hdriLight.lightIndex];
-    if (!visibleOnly || light.hdri.visible) {
+    if (!visibleOnly || light.visible) {
       // Transform ray direction from world space to HDRI local space
       // For orthonormal matrices, inverse = transpose
       const mat3 xfmInv = glm::transpose(mat3(hdriLight.xfm));
@@ -465,7 +436,7 @@ VISRTX_DEVICE float envPdf(const FrameGPUData &fd, const vec3 &rayDir)
   for (size_t i = 0; i < fd.world.numHdriLightInstances; i++) {
     const auto &hdriLight = fd.world.hdriLightInstances[i];
     const auto &light = fd.registry.lights[hdriLight.lightIndex];
-    if (!light.hdri.visible)
+    if (!light.visible)
       continue;
     const vec3 localRayDir = glm::transpose(mat3(hdriLight.xfm)) * rayDir;
     const vec3 d = light.hdri.xfm * localRayDir;
@@ -605,17 +576,20 @@ VISRTX_DEVICE void setPixelIds(const FramebufferGPUData &fb,
 // bulk), but a sample above the cap contributes only the capped value. This is
 // the base-excluding threshold — letting raw outliers into the stats lets one
 // firefly inflate σ enough to raise its own future cap, so a moderate k never
-// fires (the σ-inflation trap). Feeding the clamped value bounds that inflation,
-// which is what lets k drop to a value that actually bites. The cost is that a
-// genuinely legitimate >kσ excursion on a high-variance pixel is clipped and
-// cannot grow the cap — unavoidable for a per-pixel online clamp, which is why
-// CLAMP is the deliberately-aggressive, biased mode.
+// fires (the σ-inflation trap). Feeding the clamped value bounds that
+// inflation, which is what lets k drop to a value that actually bites. The cost
+// is that a genuinely legitimate >kσ excursion on a high-variance pixel is
+// clipped and cannot grow the cap — unavoidable for a per-pixel online clamp,
+// which is why CLAMP is the deliberately-aggressive, biased mode.
 //
 // Each channel is clamped independently to its own cap, so a chromatic
 // (single-channel) outlier is caught even when its luminance is unremarkable,
 // without a near-zero channel dragging the whole (saturated-color) pixel dark.
-VISRTX_DEVICE vec4 fireflyClamp(
-    PixelLumStats *lumStatsBuf, uint32_t idx, vec4 color, float kSigma, int warmupSamples)
+VISRTX_DEVICE vec4 fireflyClamp(PixelLumStats *lumStatsBuf,
+    uint32_t idx,
+    vec4 color,
+    float kSigma,
+    int warmupSamples)
 {
   constexpr float kWarmupCapFactor = 8.0f; // warmup cap = factor * running mean
 

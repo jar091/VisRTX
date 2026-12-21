@@ -68,6 +68,7 @@ set(CMAKE_VISIBILITY_INLINES_HIDDEN TRUE)
 #### Dependencies ####
 
 find_package(nanovdb MODULE REQUIRED)
+find_package(Threads REQUIRED)
 
 #### Build library target ####
 
@@ -99,6 +100,32 @@ endfunction()
 
 project_add_library(SHARED)
 
+# Private host-snapshot inspection for the MDL volume light regression. No
+# render parameter, device ABI change, or query in a non-test library.
+if(VISRTX_BUILD_TESTS AND VISRTX_ENABLE_MDL_SUPPORT)
+  set_property(SOURCE world/World.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    VISRTX_TEST_VOLUME_EMITTER_SNAPSHOT)
+endif()
+
+# Developer-only variants of the MDL volume light qualification. Leave unset
+# for ordinary builds. Limit the published snapshot, not the traversal BVH.
+if(DEFINED VISRTX_TEST_VOLUME_LIGHT_MODE)
+  if(NOT VISRTX_BUILD_TESTS OR NOT VISRTX_ENABLE_MDL_SUPPORT)
+    message(FATAL_ERROR "Volume light qualification requires VISRTX_BUILD_TESTS and VISRTX_ENABLE_MDL_SUPPORT")
+  endif()
+  if(VISRTX_TEST_VOLUME_LIGHT_MODE STREQUAL "reference")
+    set_property(SOURCE world/World.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+      VISRTX_TEST_VOLUME_EMITTER_LIMIT=0)
+  elseif(VISRTX_TEST_VOLUME_LIGHT_MODE STREQUAL "probes")
+    set_property(SOURCE world/World.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+      VISRTX_TEST_VOLUME_EMITTER_LIMIT=1)
+    set_property(SOURCE renderer/Interactive_ptx.cu APPEND PROPERTY COMPILE_DEFINITIONS
+      VISRTX_TRACE_VOLUME_CONNECTIONS)
+  else()
+    message(FATAL_ERROR "VISRTX_TEST_VOLUME_LIGHT_MODE must be reference, probes or unset")
+  endif()
+endif()
+
 if(VISRTX_ENABLE_MDL_SUPPORT)
   embed_resource(
       ${CMAKE_CURRENT_BINARY_DIR}/../shaders/visrtx/default.mdl
@@ -122,18 +149,23 @@ set(SOURCES
   array/Array1D.cpp
   array/Array2D.cpp
   array/Array3D.cpp
+  array/NumericArray.cpp
   array/ObjectArray.cpp
   array/UploadableArray.cpp
 
   camera/Camera.cpp
   camera/Orthographic.cpp
   camera/Perspective.cpp
+  camera/RayBuffer.cpp
   camera/UnknownCamera.cpp
 
   frame/Denoiser.cu
   frame/Frame.cu
 
-  geometry/ComputeTangent.cu
+  geometry/AuthoredTangent.cu
+  geometry/GeometryPreparation.cpp
+  geometry/PreparationResults.cpp
+  geometry/Preprocessing.cu
   geometry/Cone.cpp
   geometry/Curve.cpp
   geometry/Cylinder.cpp
@@ -177,8 +209,10 @@ set(SOURCES
   sampler/Image1D.cpp
   sampler/Image2D.cpp
   sampler/Image3D.cpp
+  sampler/ImageSampler.cpp
   sampler/PrimitiveSampler.cpp
   sampler/Sampler.cpp
+  sampler/SpatialFieldSampler.cpp
   sampler/TextureStats.cu
   sampler/TransformSampler.cpp
   sampler/UnknownSampler.cpp
@@ -202,14 +236,16 @@ set(SOURCES
   surface/Surface.cpp
 
   utility/CudaImageTexture.cpp
-  utility/DeferredArrayUploadBuffer.cpp
   utility/instrument.cpp
   utility/MemoryAllocation.cpp
   utility/PPM.cpp
+  utility/TaskExecutor.cpp
 
+  volume/Principled.cpp
   volume/TransferFunction1D.cpp
   volume/UnknownVolume.cpp
   volume/Volume.cpp
+  $<$<BOOL:${VISRTX_ENABLE_MDL_SUPPORT}>:volume/MDLVolume.cpp>
 
   world/Group.cpp
   world/Instance.cpp
@@ -220,6 +256,7 @@ set(SOURCES
     mdl/ptx.cpp
     mdl/MaterialRegistry.cpp
     mdl/SamplerRegistry.cpp
+    mdl/SceneDataInstance.cpp
     material/MDL.cpp
     material/PhysicallyBasedMDL.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/mdl/default.mdl.cpp
@@ -232,13 +269,30 @@ set(SOURCES
 )
 
 if(VISRTX_ENABLE_MDL_SUPPORT)
+  if(VISRTX_BUILD_TESTS)
+    set_property(SOURCE volume/MDLVolume.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+      VISRTX_TEST_MDL_AUXILIARY_UPLOAD)
+  endif()
   set_source_files_properties(
     material/Material.cpp
     PROPERTIES COMPILE_DEFINITIONS $<$<BOOL:${VISRTX_USE_MDL_FOR_PHYSICALLY_BASED}>:USE_MDL_FOR_PHYSICALLY_BASED>
   )
 endif()
 
-project_sources(PRIVATE ${SOURCES})
+# Share the production RGB kernel with its focused unit test without exporting
+# private symbols from the device library or compiling the CUDA source twice.
+add_library(visrtx_cuda_rgb_expansion OBJECT utility/CudaRGBExpansion.cu)
+set_target_properties(visrtx_cuda_rgb_expansion PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  CUDA_VISIBILITY_PRESET hidden
+  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+target_include_directories(visrtx_cuda_rgb_expansion PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(visrtx_cuda_rgb_expansion PRIVATE CUDA::cudart)
+target_compile_options(visrtx_cuda_rgb_expansion PRIVATE
+  ${VISRTX_CUDA_COMPILE_OPTIONS})
+project_sources(PRIVATE ${SOURCES}
+  $<TARGET_OBJECTS:visrtx_cuda_rgb_expansion>)
 set(CUDA_SOURCES ${SOURCES})
 list(FILTER CUDA_SOURCES INCLUDE REGEX ".*\\.cu$")
 
@@ -284,6 +338,7 @@ PUBLIC
   anari::anari_headers
 PRIVATE
   anari::helium
+  Threads::Threads
   CUDA::cuda_driver
   $<$<BOOL:${VISRTX_ENABLE_NVTX}>:CUDA::nvToolsExt>
   $<$<BOOL:${VISRTX_ENABLE_MDL_SUPPORT}>:libmdl>
@@ -403,6 +458,8 @@ GenerateEmbeddedPTX(spatial_field CustomFieldSampler)
 if(VISRTX_ENABLE_MDL_SUPPORT)
   GenerateEmbeddedPTX(material/shaders MDLShader ENTRIES __direct__callable__evalSurfaceMaterial)
   GenerateEmbeddedPTX(material/shaders MDLTexture)
+  GenerateEmbeddedPTX(material/shaders MDLVolume)
+  GenerateEmbeddedPTX(material/shaders MDLVolumeDirectional)
 endif()
 
 
@@ -411,7 +468,8 @@ endif()
 # Leading-comma fragment appended after the last static entry; empty list -> empty fragment.
 set(VISRTX_OPTIONAL_DEVICE_DEPENDENCIES_LIST "")
 if(VISRTX_ENABLE_MDL_SUPPORT)
-  list(APPEND VISRTX_OPTIONAL_DEVICE_DEPENDENCIES_LIST visrtx_material_mdl)
+  list(APPEND VISRTX_OPTIONAL_DEVICE_DEPENDENCIES_LIST visrtx_material_mdl
+    visrtx_mdl_scene_data visrtx_mdl_animation_time)
 endif()
 if(VISRTX_ENABLE_MATERIALX_SUPPORT)
   list(APPEND VISRTX_OPTIONAL_DEVICE_DEPENDENCIES_LIST visrtx_material_materialx)
@@ -449,6 +507,14 @@ if (VISRTX_USE_SOVERSION)
   set_target_properties(${PROJECT_NAME}
       PROPERTIES VERSION "${CMAKE_PROJECT_VERSION}" SOVERSION "${CMAKE_PROJECT_VERSION_MAJOR}")
 endif()
+
+# The derived Sobol table and FastOwen operations retain upstream notices in
+# source and binary distributions, including builds with tests disabled.
+install(FILES
+  ${CMAKE_CURRENT_LIST_DIR}/../apps/tests/unit/sobol/LICENSE.pbrt
+  ${CMAKE_CURRENT_LIST_DIR}/../apps/tests/unit/sobol/LICENSE.joe-kuo
+  ${CMAKE_CURRENT_LIST_DIR}/../apps/tests/unit/sobol/NOTICE
+  DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/VisRTX/licenses/sobol)
 
 install(TARGETS ${PROJECT_NAME}
   EXPORT VisRTX_Exports

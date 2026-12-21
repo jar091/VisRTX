@@ -51,6 +51,7 @@ Light::Light(DeviceGlobalState *s)
 void Light::commitParameters()
 {
   m_color = getParam<vec3>("color", vec3(1.f));
+  m_visible = getParam<bool>("visible", true);
 }
 
 void Light::markFinalized()
@@ -63,7 +64,21 @@ LightGPUData Light::gpuData() const
 {
   LightGPUData retval;
   retval.color = m_color;
+  retval.visible = m_visible;
   return retval;
+}
+
+box3 transformedBoxBounds(
+    const mat4 &xfm, const vec3 &center, const vec3 &halfExtent)
+{
+  box3 bounds;
+  for (int i = 0; i < 8; ++i) {
+    const vec3 corner(i & 1 ? halfExtent.x : -halfExtent.x,
+        i & 2 ? halfExtent.y : -halfExtent.y,
+        i & 4 ? halfExtent.z : -halfExtent.z);
+    bounds.extend(xfmPoint(xfm, center + corner));
+  }
+  return bounds;
 }
 
 Light *Light::createInstance(std::string_view subtype, DeviceGlobalState *d)
@@ -87,6 +102,16 @@ Light *Light::createInstance(std::string_view subtype, DeviceGlobalState *d)
 bool Light::isHDRI() const
 {
   return false;
+}
+
+bool Light::hasAreaProxy() const
+{
+  return false;
+}
+
+box3 Light::areaProxyBounds(const mat4 &) const
+{
+  return box3();
 }
 
 float Light::pickPower(const mat4 &xfm, float sceneRadius) const

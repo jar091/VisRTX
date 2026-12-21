@@ -29,27 +29,79 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#pragma once
-
-#include "geometry/Triangle.h"
-// anari
-#include <anari/anari_cpp.hpp>
-// glm
-#include <glm/fwd.hpp>
+#include "ImageSampler.h"
+#include "utility/AnariTypeHelpers.h"
 
 namespace visrtx {
 
-// Compute per vertex tangent for the given triangle geometry
-// Returns true on success
-bool computeGeometryVertexTangent(Triangle *triangle, glm::vec4 *dst);
+ImageSampler::ImageSampler(DeviceGlobalState *d, const char *subtype)
+    : Sampler(d), m_subtype(subtype), m_image(this)
+{}
 
-// Pad a VEC3 tangent array into the internal vec4(T, sign) layout the shader
-// expects. The ANARI spec allows authoring tangents as plain VEC3 (no
-// handedness), so the missing w component is defaulted to +1 (right-handed).
-// Both pointers are device memory; count is the number of tangents. Returns
-// false (and reports the error) if the conversion fails, so the caller can
-// drop the tangents rather than read an uninitialized buffer.
-bool convertTangentsVec3ToVec4(
-    Triangle *triangle, const glm::vec3 *src, glm::vec4 *dst, size_t count);
+ImageSampler::~ImageSampler()
+{
+  // Runs before m_image is released, which may free the array's storage.
+  cleanupTextureObjects();
+}
+
+bool ImageSampler::isValid() const
+{
+  return m_texture && m_texels;
+}
+
+int ImageSampler::numChannels() const
+{
+  return m_image ? numANARIChannels(m_image->elementType()) : 0;
+}
+
+void ImageSampler::setImage(NumericArray *image)
+{
+  // Dropping the old array may free its storage; destroy what refers to it.
+  if (image != m_image.get())
+    cleanupTextureObjects();
+  m_image = image;
+}
+
+NumericArray *ImageSampler::imageArray() const
+{
+  return m_image.get();
+}
+
+void ImageSampler::finalize()
+{
+  cleanupTextureObjects();
+  if (!m_image) {
+    upload();
+    reportMessage(ANARI_SEVERITY_WARNING,
+        "missing required parameter 'image' on %s sampler",
+        m_subtype);
+    return;
+  }
+
+  const auto format = m_image->elementType();
+  if (numANARIChannels(format) == 0) {
+    upload();
+    reportMessage(ANARI_SEVERITY_WARNING,
+        "invalid texture type encountered in %s sampler (%s)",
+        m_subtype,
+        anari::toString(format));
+    return;
+  }
+
+  if (auto cuArray = m_image->cudaArray())
+    makeTextureObjects(cuArray, format);
+  // Failed uploads publish an invalid sampler rather than stale handles.
+  upload();
+}
+
+void ImageSampler::cleanupTextureObjects()
+{
+  if (m_texels)
+    cudaDestroyTextureObject(m_texels);
+  if (m_texture)
+    cudaDestroyTextureObject(m_texture);
+  m_texels = {};
+  m_texture = {};
+}
 
 } // namespace visrtx

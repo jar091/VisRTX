@@ -200,9 +200,7 @@ VISRTX_DEVICE const VolumeGPUData &volumeData(const FrameGPUData &frameData)
 VISRTX_DEVICE const SpatialFieldGPUData &fieldData(
     const FrameGPUData &frameData, const VolumeGPUData &volumeData)
 {
-  // Currently only TF1D volume type is supported, so assume this is what we
-  // have
-  return frameData.registry.fields[volumeData.data.tf1d.field];
+  return frameData.registry.fields[volumeData.field];
 }
 
 VISRTX_DEVICE void computeTangentSpace(
@@ -249,7 +247,8 @@ VISRTX_DEVICE void computeTangentSpace(
 
     const bool hasTangentsFV = ggd.tri.vertexTangentsFV != nullptr;
     const bool hasTangentsV = ggd.tri.vertexTangents != nullptr;
-    if (hasTangentsFV || hasTangentsV) {
+    hit.deriveTangentFrame = !hasTangentsFV && !hasTangentsV;
+    if (!hit.deriveTangentFrame) {
       const uvec3 tIdx =
           hasTangentsFV ? uvec3(0, 1, 2) + (hit.primID * 3) : idx;
       const vec4 *tArr =
@@ -300,9 +299,37 @@ VISRTX_DEVICE void computeTangentSpace(
       hit.Ng = -hit.Ng;
     hit.Ns = hit.Ng;
 
-    auto tangentSpace = computeOrthonormalBasis(hit.Ng);
-    hit.tU = tangentSpace[0];
-    hit.tV = tangentSpace[1];
+    hit.deriveTangentFrame = ggd.quad.vertexTangents == nullptr;
+    if (!hit.deriveTangentFrame) {
+      // Interpolate bilinearly over the quad, like its attributes (see
+      // readAttributeValue), building each corner's bitangent from its own
+      // sign and normal as the triangle path does.
+      // The quad's corners, ordered like v0..v3 in readAttributeValue.
+      const uvec3 i0 = ggd.quad.indices[primID & ~0x1u];
+      const uvec3 i1 = ggd.quad.indices[(primID & ~0x1u) + 1];
+      const uint32_t corner[4] = {i0.x, i0.y, i1.x, i0.z};
+      vec3 T[4], B[4];
+      for (int i = 0; i < 4; i++) {
+        const vec4 t = ggd.quad.vertexTangents[corner[i]];
+        const vec3 N =
+            ggd.quad.vertexNormals ? ggd.quad.vertexNormals[corner[i]] : hit.Ng;
+        T[i] = vec3(t);
+        B[i] = t.w * cross(N, vec3(t));
+      }
+      const float u = primID & 0x1 ? b.y : 1.f - b.y;
+      const float v = primID & 0x1 ? b.z : 1.f - b.z;
+      const auto bilerp = [&](const vec3 *c) {
+        const vec3 l0 = c[1] + (c[0] - c[1]) * u;
+        const vec3 l1 = c[2] + (c[3] - c[2]) * u;
+        return l1 + (l0 - l1) * v;
+      };
+      hit.tU = normalize(bilerp(T));
+      hit.tV = normalize(bilerp(B));
+    } else {
+      auto tangentSpace = computeOrthonormalBasis(normalize(hit.Ng));
+      hit.tU = tangentSpace[0];
+      hit.tV = tangentSpace[1];
+    }
     break;
   }
   case GeometryType::SPHERE:
@@ -423,6 +450,7 @@ VISRTX_DEVICE void populateSurfaceHit(SurfaceHit &hit)
   hit.material = &md;
   hit.t = ray::t();
   hit.hitpoint = ray::hitpoint();
+  hit.V = -normalize(ray::direction());
   hit.uvw = ray::uvw(gd.type);
   hit.primID = ray::primID();
   if (gd.type == GeometryType::ISOSURFACE)
@@ -467,6 +495,7 @@ VISRTX_DEVICE void populateVolumeHit(VolumeHit &hit)
 
   hit.foundHit = true;
   hit.volume = &ray::volumeData(fd);
+  hit.domainIndex = ray::objID();
   hit.instance = &ivd;
 
   const auto ro = optixGetWorldRayOrigin();
@@ -489,6 +518,33 @@ VISRTX_DEVICE void populateHit()
     auto &hit = ray::rayData<VolumeHit>();
     ray::populateVolumeHit(hit);
   }
+}
+
+// Analytic area-light proxy hit (ADR 0009).
+//
+// Deliberately NOT populateSurfaceHit: that reads the hit's Surface, Geometry,
+// Material and surface-instance records, and a proxy has none of them. Only the
+// fields a proxy can honestly answer are filled; instance/geometry/material
+// stay null and callers gate on hit.isLightProxy().
+//
+// The ID channels are left at their SurfaceHit defaults (~0u) on purpose, so a
+// visible light never masquerades as a real scene object in a picking or ID
+// pass. A consumer that reads primID/objID/instID off a proxy hit without
+// checking isLightProxy() therefore gets the sentinel, not a real object's id
+// -- wrong, but not a crash, unlike the null instance/geometry/material
+// pointers.
+VISRTX_DEVICE void populateLightProxyHit()
+{
+  auto &hit = ray::rayData<SurfaceHit>();
+
+  hit.foundHit = true;
+  hit.isFrontFace = true; // the intersector already culled the dark side
+  hit.t = ray::t();
+  hit.hitpoint = ray::hitpoint();
+  hit.epsilon = epsilonFrom(ray::hitpoint(), ray::direction(), ray::t());
+  hit.lightProxyUv = vec2(bit_cast<float>(optixGetAttribute_0()),
+      bit_cast<float>(optixGetAttribute_1()));
+  hit.lightProxyIndex = optixGetAttribute_2();
 }
 
 } // namespace ray

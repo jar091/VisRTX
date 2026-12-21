@@ -35,13 +35,17 @@
 #include "Material.h"
 #include "gpu/gpu_objects.h"
 #include "mdl/MaterialRegistry.h"
+#include "mdl/SceneDataInstance.h"
 #include "optix_visrtx.h"
 
 #include "libmdl/ArgumentBlockInstance.h"
 #include "libmdl/EmissionDescriptor.h"
 #include "sampler/Sampler.h"
 
+#include <future>
 #include <optional>
+#include <string>
+#include <tuple>
 #include <unordered_map>
 
 namespace visrtx {
@@ -53,6 +57,11 @@ struct MDL : public Material
 
   void commitParameters() override;
   void finalize() override;
+
+  void prepareVolume();
+  bool volumeMayEmit() const;
+  const char *volumeError() const;
+  uint32_t volumeFieldId(std::string_view name) const;
 
   // A raw `mdl` material publishes an emission descriptor folded from its IR
   // against its live arguments (ADR 0007). The renderer policy registers the
@@ -69,7 +78,12 @@ struct MDL : public Material
   // Update actual implementation index to use for the material.
   void syncImplementationIndex();
   // Handle argument block update
-  void syncParameters();
+  void syncParameters(bool volume = false);
+
+  // Kick off the compile for this material during commitParameters so a whole
+  // flush of materials compiles in parallel; syncSource() collects the future
+  // in finalize when its key matches (ADR 0009).
+  void beginAsyncAcquire();
 
  protected:
   // Source handoff for subclasses that GENERATE their MDL source during
@@ -93,13 +107,29 @@ struct MDL : public Material
   // The last source did not load and the default material stands in for it.
   bool m_sourceFailed{false};
 
+  // Argument values a subclass derives from its app params, applied over the
+  // app's params when building the argument block. Like m_sourceHandoff, this
+  // leaves the app's params untouched; subclasses re-populate it every commit.
+  std::map<std::string, helium::AnariAny> m_parameterOverrides;
+
  private:
   MaterialGPUData gpuData() const override;
   std::map<std::string, helium::AnariAny> m_parameterMap;
 
   void clearSamplers();
+  void discardPendingAcquire();
+  void validateArgumentNames();
 
+  std::optional<mdl::SceneDataInstance> m_sceneDataInstance;
+  DeviceBuffer m_sceneDataBuffer;
+  void syncSceneData();
   DeviceBuffer m_argBlockBuffer;
+  DeviceBuffer m_volumeArgBlockBuffer;
+  std::optional<libmdl::ArgumentBlockInstance> m_volumeArgumentBlockInstance;
+  bool m_diffuseReflectionOnly{false};
+  mdl::MaterialRegistry::VolumeEmissionInfo m_volumeEmission;
+  std::string m_volumeError;
+  libmdl::SceneDataDescriptor m_volumeSceneData;
 
   std::string m_source;
   std::string m_sourceType;
@@ -109,17 +139,36 @@ struct MDL : public Material
     Sampler *sampler = nullptr;
     std::string name;
     bool isFromRegistry = false;
-    bool operator==(const SamplerDesc &other) const
+    bool fixedIndex =
+        false; // target/default ID, including an unresolved texture
+    bool free() const
     {
-      return sampler == other.sampler && name == other.name
-          && isFromRegistry == other.isFromRegistry;
+      return !fixedIndex && !sampler;
     }
   };
+  void acquireDefaults(
+      const libmdl::ArgumentBlockDescriptor &, std::vector<SamplerDesc> &);
+  void syncVolumeParameters();
+  // Successful registry key, including a fallback, until release.
+  std::string m_acquiredSourceKey;
+  bool m_volumePending{false};
   std::vector<SamplerDesc> m_samplers;
+  std::vector<SamplerDesc> m_volumeSamplers;
+  std::vector<size_t> m_volumeTextureOffsets;
+  std::vector<uint32_t> m_volumeBodyTextureIds;
+  // One-based indices into m_volumeSamplers for the current GPU binding.
+  std::vector<uint32_t> m_volumeTextureSlots;
 
   libmdl::Uuid m_uuid{};
-  mdl::MaterialRegistry::ImplementationIndex m_implementationIndex{};
+  mdl::MaterialRegistry::ImplementationIndex m_implementationIndex{
+      mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX};
   std::optional<libmdl::ArgumentBlockInstance> m_argumentBlockInstance;
+
+  // Prefetched compile started in commitParameters. Consumed by syncSource when
+  // m_pendingAcquireKey matches the source it resolves; a leftover future is
+  // released so a prefetch that finalize ends up not using never leaks a slot.
+  std::future<mdl::MaterialRegistry::AcquiredMaterial> m_pendingAcquire;
+  std::string m_pendingAcquireKey;
   // Folded at finalize from the registry's compile-time IR (keyed by m_uuid)
   // against this instance's live arguments and samplers.
   libmdl::EmissionDescriptor m_emissionDescriptor;

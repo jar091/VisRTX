@@ -43,12 +43,11 @@ VISRTX_CALLABLE float
 __direct_callable__sampleDistanceStructuredRectilinear(ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
-    float *extinction,
     bool *didScatter,
     vec3 *normal)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   SamplerStateBox<StructuredRectilinearSamplerState> stateBox;
   auto &samplerState = stateBox.state;
   initStructuredRectilinearSampler(samplerState, &field);
@@ -57,7 +56,6 @@ __direct_callable__sampleDistanceStructuredRectilinear(ScreenSample *ss,
       samplerState,
       field,
       *albedo,
-      *extinction,
       *didScatter,
       normal);
 }
@@ -67,7 +65,7 @@ __direct_callable__ratioTrackTransmittanceStructuredRectilinear(
     ScreenSample *ss, const VolumeHit *hit, vec3 *attenuation)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   SamplerStateBox<StructuredRectilinearSamplerState> stateBox;
   auto &samplerState = stateBox.state;
   initStructuredRectilinearSampler(samplerState, &field);
@@ -78,16 +76,12 @@ __direct_callable__ratioTrackTransmittanceStructuredRectilinear(
 VISRTX_CALLABLE float __direct_callable__rayMarchVolumeStructuredRectilinear(
     ScreenSample *ss,
     const VolumeHit *hit,
-    vec3 *color,
-    vec3 *normal,
-    float *opacity,
-    float invSamplingRate)
+    VolumeMarch *march)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   SamplerStateBox<StructuredRectilinearSamplerState> stateBox;
   auto &samplerState = stateBox.state;
   initStructuredRectilinearSampler(samplerState, &field);
-  return detail::latticeRayMarchVolume(
-      *ss, *hit, samplerState, field, color, normal, *opacity, invSamplingRate);
+  return detail::latticeRayMarchVolume(*ss, *hit, samplerState, field, *march);
 }

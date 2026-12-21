@@ -50,6 +50,15 @@ struct Light : public RegisteredObject<LightGPUData>
 
   virtual bool isHDRI() const;
 
+  // Analytic AREA lights (quad, ring) get a traceable proxy so a camera or
+  // BSDF-continuation ray can hit them (ADR 0009). Others have no extent to
+  // show and return false.
+  virtual bool hasAreaProxy() const;
+
+  // World-space bounds of this light's emitting surface under an instance
+  // transform, for the proxy BLAS. Only meaningful when hasAreaProxy().
+  virtual box3 areaProxyBounds(const mat4 &xfm) const;
+
   // Pick Power of this light under an instance transform, for the
   // power-proportional Light Pick. sceneRadius sizes the infinite lights.
   float pickPower(const mat4 &xfm, float sceneRadius) const;
@@ -58,7 +67,16 @@ struct Light : public RegisteredObject<LightGPUData>
   virtual LightGPUData gpuData() const override = 0;
 
   vec3 m_color{1.f};
+  // See LightGPUData::visible. Read for every subtype; the delta lights simply
+  // have nothing to show.
+  bool m_visible{true};
 };
+
+// World bounds of an object-space box, from its transformed corners. Corners
+// rather than a transformed extent, so a rotated instance still gets a correct
+// (if conservative) bound instead of one shrunk along the rotated axes.
+box3 transformedBoxBounds(
+    const mat4 &xfm, const vec3 &center, const vec3 &halfExtent);
 
 } // namespace visrtx
 

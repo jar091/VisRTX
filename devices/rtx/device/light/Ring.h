@@ -41,6 +41,9 @@ struct Ring : public Light
 
   void commitParameters() override;
 
+  bool hasAreaProxy() const override;
+  box3 areaProxyBounds(const mat4 &xfm) const override;
+
  private:
   LightGPUData gpuData() const override;
 

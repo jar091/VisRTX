@@ -101,6 +101,19 @@ void StructuredRegularField::commitParameters()
 
   auto dataCentering = getParamString("dataCentering", "node");
   m_cellCentered = (dataCentering == "cell");
+  // KHR_SPATIAL_FIELD_STRUCTURED_REGULAR_CELL_CENTERED: standard boolean
+  // spelling of the same concept; takes precedence over the VISRTX
+  // 'dataCentering' string parameter when both are provided.
+  if (hasParam("cellCentered", ANARI_BOOL)) {
+    bool khrCellCentered = getParam<bool>("cellCentered", false);
+    if (hasParam("dataCentering", ANARI_STRING)
+        && khrCellCentered != m_cellCentered) {
+      reportMessage(ANARI_SEVERITY_INFO,
+          "both 'cellCentered' and 'dataCentering' set on structuredRegular "
+          "spatial field; using 'cellCentered'");
+    }
+    m_cellCentered = khrCellCentered;
+  }
   m_filter = getParamString("filter", "linear");
   m_data = getParamObject<Array3D>("data");
 
@@ -137,19 +150,22 @@ void StructuredRegularField::finalize()
   cudaMalloc3DArray(
       &m_cudaArray, &desc, make_cudaExtent(dims.x, dims.y, dims.z));
 
+  // The field samples its own CUDA array: copy straight from the host data
+  // rather than through a linear device copy, which would only double peak
+  // memory. App-provided device memory is copied as is.
+  const void *src = m_data->data(AddressSpace::HOST);
+  if (!src)
+    src = m_data->dataGPU();
+
   cudaMemcpy3DParms copyParams;
   std::memset(&copyParams, 0, sizeof(copyParams));
-  copyParams.srcPtr = make_cudaPitchedPtr(const_cast<void *>(m_data->dataGPU()),
-      dims.x * anari::sizeOf(format),
-      dims.x,
-      dims.y);
+  copyParams.srcPtr = make_cudaPitchedPtr(
+      const_cast<void *>(src), dims.x * anari::sizeOf(format), dims.x, dims.y);
   copyParams.dstArray = m_cudaArray;
   copyParams.extent = make_cudaExtent(dims.x, dims.y, dims.z);
-  copyParams.kind = cudaMemcpyDeviceToDevice;
+  copyParams.kind = cudaMemcpyDefault;
 
   cudaMemcpy3D(&copyParams);
-
-  m_data->evictGPU();
 
   cudaResourceDesc resDesc;
   std::memset(&resDesc, 0, sizeof(resDesc));

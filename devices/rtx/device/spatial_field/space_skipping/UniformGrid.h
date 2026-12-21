@@ -36,13 +36,26 @@
 
 namespace visrtx {
 
-constexpr int MACROCELL_SIZE = 8;
+struct NvdbDomain
+{
+  const nanovdb::Map &map;
+  const nanovdb::CoordBBox &indexBounds;
+};
 
 struct UniformGrid
 {
   void init(ivec3 dims, box3 objectBounds);
 
-  void computeValueRanges(const SpatialFieldGPUData &sfgd);
+  bool computeValueRanges(const SpatialFieldGPUData &sfgd,
+      const NvdbDomain *regularNvdb = nullptr);
+
+  // Return a conservative positive-density upper bound. Local ranges are
+  // usable only when the baked cell partition matches object-space traversal.
+  bool densityBounds(float &maximum, bool &local);
+  bool hasLocalNvdbRanges() const
+  {
+    return m_densityRanges == DensityRanges::LocalNvdb;
+  }
 
   void cleanup();
   UniformGridData gpuData() const;
@@ -50,17 +63,29 @@ struct UniformGrid
   // used as a constant lower bound for residual / decomposition tracking; max
   // is the Woodcock majorant.
   void computeOpacityBounds(CUstream stream,
+      float2 *opacityBounds,
       cudaTextureObject_t cm,
       size_t cmSize,
-      box1 cmRange = {0.f, 1.f});
+      box1 cmRange = {0.f, 1.f}) const;
 
   size_t numCells() const;
+  size_t numRanges() const;
 
   box1 *m_valueRanges = nullptr;
-  float2 *m_opacityBounds = nullptr; // .x = min, .y = max
   ivec3 m_dims{0};
   ivec3 m_fieldDims{0};
   box3 m_objectBounds;
+
+ private:
+  enum class DensityRanges
+  {
+    Unavailable,
+    Local,
+    LocalNvdb,
+    Global
+  };
+  DensityRanges m_densityRanges{DensityRanges::Unavailable};
+  float m_densityMax{-1.f}; // lazily reduced once per field bake
 };
 
 } // namespace visrtx

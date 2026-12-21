@@ -34,6 +34,8 @@
 #include "gpu_decl.h"
 #include "gpu_math.h"
 #include "gpu_objects.h"
+#include "pcg.h"
+#include "samplerContracts.h"
 
 #ifdef USE_MDL
 #include <mi/neuraylib/target_code_types.h>
@@ -74,6 +76,46 @@ struct NextRay
   uint32_t flags{NEXT_RAY_NONE};
 };
 
+// Optional Sobol overlay for EvaluateNextRay. First `n` uniforms come from
+// u[0..n); the rest fall back to PCG. n==0 means all PCG; Interactive uses
+// nullptr by default. Quality fills n=4 from Sobol dims 8–11 per surface
+// vertex, with bounce/transparency reseeding. Categorical material decisions
+// consume this same branch-dependent sequence, not a separate PCG stream.
+// Initialize cursor=0. Non-null overlays require 0<=n<=4, 0<=cursor<=n;
+// exhausted cursors saturate at n. Null overlays require cursor=0 and leave it
+// unchanged. Invalid states abort/trap even with NDEBUG. PCG must be valid
+// whenever a fallback draw is needed; supplied values never touch PCG.
+struct NextRayQmc
+{
+  float u[4];
+  int n;
+};
+
+VISRTX_DEVICE float nextRayUniform(
+    RandState *rs, const NextRayQmc *qmc, int &cursor)
+{
+  if (qmc) {
+    if (qmc->n < 0 || qmc->n > 4 || cursor < 0 || cursor > qmc->n)
+      detail::samplerContractFailure();
+    if (cursor < qmc->n)
+      return qmc->u[cursor++];
+  } else if (cursor != 0)
+    detail::samplerContractFailure();
+  return pcg_uniform(rs);
+}
+
+// MDL requests a fixed four-component sample; native PBR must keep its
+// conditional cursor consumption instead of eagerly calling this helper.
+VISRTX_DEVICE ::float4 materialUniform4(RandState &rs, const NextRayQmc *qmc)
+{
+  int cursor = 0;
+  const float x = nextRayUniform(&rs, qmc, cursor);
+  const float y = nextRayUniform(&rs, qmc, cursor);
+  const float z = nextRayUniform(&rs, qmc, cursor);
+  const float w = nextRayUniform(&rs, qmc, cursor);
+  return {x, y, z, w};
+}
+
 // Matte
 struct MatteShadingState
 {
@@ -86,7 +128,10 @@ struct MatteShadingState
 struct PhysicallyBasedShadingState
 {
   vec3 baseColor;
-  vec3 normal;
+  // The BSDF uses the view-adjusted normal (adjustNormalForView.h). The normal
+  // AOV reports shadingNormal, before the view-dependent adjustment.
+  vec3 viewAdjustedNormal;
+  vec3 shadingNormal;
   float opacity;
   float metallic;
   float roughness;
@@ -102,7 +147,7 @@ struct PhysicallyBasedShadingState
   vec3 specularColor;
   float clearcoat;
   float clearcoatRoughness;
-  vec3 clearcoatNormal;
+  vec3 viewAdjustedClearcoatNormal;
   float thickness;
   float attenuationDistance;
   vec3 attenuationColor;
@@ -118,11 +163,34 @@ struct PhysicallyBasedShadingState
 // https://raytracing-docs.nvidia.com/mdl/api/mi_neuray_example_execution_native.html
 //  and
 //  https://raytracing-docs.nvidia.com/mdl/api/mi_neuray_example_execution_ptx.html
+struct MDLVolumeSceneData
+{
+  const visrtx::MDLVolumeFieldBinding *bindings;
+  uint32_t count;
+  visrtx::vec3 objectPosition;
+};
+
 struct TextureHandler : mi::neuraylib::Texture_handler_base
 {
   const visrtx::FrameGPUData *fd;
   const visrtx::DeviceObjectIndex *samplers;
   unsigned int numSamplers;
+
+  // adapt_normal (MDLTexture_ptx.cu) keeps the shading normal valid for the
+  // viewer V, and records the first input as shadingNormal for the normal AOV.
+  visrtx::vec3 V;
+  visrtx::vec3 shadingNormal;
+  bool normalAdapted;
+  // Attribute0..3 xyz share state.text_coords, whose ABI requires float3
+  // stride. Keep w and color separately, without retaining the shading hit.
+  float attributeW[4];
+  visrtx::vec4 attributeColor;
+  unsigned int attributePresentMask;
+  unsigned int attributeUniformMask;
+  const visrtx::MDLSceneDataBinding *sceneData;
+  unsigned int numSceneData;
+  const visrtx::MDLSceneDataFloat *sceneDataFloat;
+  const MDLVolumeSceneData *volumeSceneData;
 };
 
 using ShadingStateMaterial = mi::neuraylib::Shading_state_material;
@@ -252,6 +320,12 @@ struct NvdbRectilinearSamplerState
   vec3 worldOrigin;
   vec3 worldVoxelStep;
   SpatialFieldFilter filter;
+};
+
+struct MdlVolumeSegmentSample
+{
+  glm::dvec3 emission{0.}; // integral along the whole flight
+  float directionalBias{0.f}; // local to the accepted collision
 };
 
 struct VolumeSamplingState

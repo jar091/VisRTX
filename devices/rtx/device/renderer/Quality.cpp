@@ -37,8 +37,12 @@
 
 namespace visrtx {
 
+// Shadow rays name no light-proxy CH: they never set a proxy visibility bit, so
+// a light can neither shadow the scene nor shadow itself (ADR 0009).
 static const std::array<HitgroupFunctionNames, 2> g_qualityHitNames = {
-    HitgroupFunctionNames{"__closesthit__shading", "__anyhit__shading"},
+    HitgroupFunctionNames{"__closesthit__shading",
+        "__anyhit__shading",
+        "__closesthit__lightProxy"},
     HitgroupFunctionNames{"__closesthit__shadow", "__anyhit__shadow"}};
 
 static const auto g_qualityMissNames =
@@ -49,7 +53,8 @@ Quality::Quality(DeviceGlobalState *s) : Renderer(s) {}
 void Quality::commitParameters()
 {
   Renderer::commitParameters();
-  m_maxRayDepth = std::max(getParam<int>("maxRayDepth", 5), 1);
+  m_fog = parseFogParameters().value_or(FogGPUData{});
+  m_maxRayDepth = std::max(getParam<int>("maxRayDepth", 12), 1);
   m_maxTransparencyDepth = std::max(getParam<int>("maxTransparencyDepth", 32), 0);
 
   // Path length limits and clamps with the names and the meaning of Cycles.

@@ -36,6 +36,8 @@
 #include "gpu/gpu_objects.h"
 #include "gpu/gpu_util.h"
 #include "gpu/intersectPrimitives.h" // CapBit (cylinder/cone cap enablement)
+#include "gpu/lightGeometry.h" // area light leaves shared with the hit-side deposit
+#include "gpu/quadLightTexture.h"
 
 // glm
 #include <glm/ext/matrix_float3x3.hpp>
@@ -68,6 +70,7 @@ struct LightSample
   vec3 dir; // Unit direction vector from hit point to light sample
   float dist; // Distance from hit point to light sample
   float pdf; // Probability density function value for this sample
+  uint32_t emitterPrim{~0u}; // raw primitive index for a geometry-light sample
 };
 
 // Shadow rays toward a Geometry Light's sampled point must stop just short of
@@ -118,102 +121,104 @@ VISRTX_DEVICE LightSample samplePointLight(
   return ls;
 }
 
-VISRTX_DEVICE LightSample sampleSphereLight(
-    const LightGPUData &ld, const mat4 &xfm, const vec3 &origin, RandState &rs)
+VISRTX_DEVICE LightSample sampleSphereLight(const LightGPUData &ld,
+    const mat4 &xfm,
+    const vec3 &origin,
+    RandState &rs,
+    bool useQmc = false,
+    uint32_t sampleIndex = 0,
+    uint32_t pixelSeed = 0)
 {
   LightSample ls;
-  auto u1 = pcg_uniform(&rs);
-  auto u2 = pcg_uniform(&rs);
+  auto u = [&](uint32_t dim) {
+    return useQmc ? owenSobol(sampleIndex, dim, pixelSeed) : pcg_uniform(&rs);
+  };
+  auto u1 = u(kSobolDimCdfY);
+  auto u2 = u(kSobolDimCdfX);
 
-  // Note: assumes uniform scaling (or none) of the light by the instance.
-  const vec3 center = xfmPoint(xfm, ld.sphere.position);
-  const float radius = ld.sphere.radius
-      * glm::length(xfmVec(xfm, vec3(1.f, 0.f, 0.f)));
-  const vec3 toCenter = center - origin;
-  const float distCenter2 = dot(toCenter, toCenter);
-  const float radius2 = radius * radius;
+  const auto &sphere = ld.sphere;
+  const vec3 objOrigin = xfmPoint(glm::affineInverse(xfm), origin);
 
-  // Sphere emits uniformly in all directions (Lambertian)
-  ls.radiance = ld.color * ld.sphere.intensity;
-
-  if (distCenter2 <= radius2) {
+  // Direction and distance in the light's object frame, see lightGeometry.h.
+  vec3 objDir;
+  float objDist;
+  const float phi = kTwoPi * u2;
+  if (sphereContains(sphere, objOrigin)) {
     // Inside the light: every direction sees it.
-    auto z = 1.f - 2.f * u1;
-    auto r = sqrtf(fmaxf(0.f, 1.f - z * z));
-    auto phi = kTwoPi * u2;
-    ls.dir = vec3(r * cosf(phi), r * sinf(phi), z);
-    ls.dist = radius;
-    ls.pdf = 1.f / (4.f * kPi);
-    return ls;
+    const float z = 1.f - 2.f * u1;
+    const float r = sqrtf(fmaxf(0.f, 1.f - z * z));
+    objDir = vec3(r * cosf(phi), r * sinf(phi), z);
+    const vec3 toCenter = sphere.position - objOrigin;
+    const float b = dot(objDir, toCenter);
+    const float c = dot(toCenter, toCenter) - pow2(sphere.radius);
+    objDist = b + sqrtf(fmaxf(0.f, b * b - c));
+  } else {
+    // Uniformly sample the cone of directions subtended by the sphere: every
+    // sample hits the light.
+    const vec3 toCenter = sphere.position - objOrigin;
+    const float distCenter = length(toCenter);
+    const float oneMinusCos =
+        u1 * sphereOneMinusCosThetaMax(sphere, objOrigin);
+    const float cosTheta = 1.f - oneMinusCos;
+    const float sinTheta = sqrtf(oneMinusCos * (2.f - oneMinusCos));
+    objDir = normalize(computeOrthonormalBasis(toCenter / distCenter)
+        * vec3(sinTheta * cosf(phi), sinTheta * sinf(phi), cosTheta));
+    // Near intersection with the sphere.
+    objDist = fmaxf(0.f,
+        distCenter * cosTheta
+            - sqrtf(fmaxf(
+                0.f, pow2(sphere.radius) - pow2(distCenter * sinTheta))));
   }
 
-  // Uniformly sample the cone of directions subtended by the sphere: exact
-  // pdf 1 / solid angle, and every sample hits the light.
-  const float distCenter = sqrtf(distCenter2);
-  const vec3 w = toCenter / distCenter;
-  const float sinThetaMax2 = radius2 / distCenter2;
-  const float cosThetaMax = sqrtf(fmaxf(0.f, 1.f - sinThetaMax2));
-  const float cosTheta = 1.f - u1 * (1.f - cosThetaMax);
-  const float sinTheta = sqrtf(fmaxf(0.f, 1.f - cosTheta * cosTheta));
-  const float phi = kTwoPi * u2;
-
-  const vec3 a = fabsf(w.x) > 0.9f ? vec3(0.f, 1.f, 0.f) : vec3(1.f, 0.f, 0.f);
-  const vec3 u = normalize(cross(a, w));
-  const vec3 v = cross(w, u);
-  ls.dir = normalize(
-      u * (sinTheta * cosf(phi)) + v * (sinTheta * sinf(phi)) + w * cosTheta);
-
-  // Distance to the near intersection with the sphere.
-  const float b = dot(ls.dir, toCenter);
-  const float disc = fmaxf(0.f, b * b - (distCenter2 - radius2));
-  ls.dist = fmaxf(0.f, b - sqrtf(disc));
-
-  const float solidAngle = kTwoPi * (1.f - cosThetaMax);
-  ls.pdf = solidAngle > 0.f ? 1.f / solidAngle : 0.f;
-  if (!(ls.pdf > 0.f))
-    ls.radiance = vec3(0.f);
+  const vec3 worldDir = xfmVec(xfm, objDir);
+  const float len = length(worldDir);
+  ls.dir = worldDir / len;
+  ls.dist = objDist * len;
+  // The density comes from the shared leaf the hit-side deposit calls (ADR
+  // 0009), so the two densities are one function.
+  ls.pdf = sphereSolidAnglePdf(sphere, xfm, objOrigin, objDir);
+  // Sphere emits uniformly in all directions (Lambertian)
+  ls.radiance =
+      ls.pdf > 0.f ? sphereRadiance(sphere, ld.color) : vec3(0.f);
 
   return ls;
 }
 
-VISRTX_DEVICE LightSample sampleRectLight(
-    const LightGPUData &ld, const mat4 &xfm, const vec3 &origin, RandState &rs)
+VISRTX_DEVICE LightSample sampleRectLight(const LightGPUData &ld,
+    const mat4 &xfm,
+    const vec3 &origin,
+    RandState &rs,
+    bool useQmc = false,
+    uint32_t sampleIndex = 0,
+    uint32_t pixelSeed = 0)
 {
   LightSample ls;
-  auto uv = vec2(pcg_uniform(&rs), pcg_uniform(&rs));
+  auto u = [&](uint32_t dim) {
+    return useQmc ? owenSobol(sampleIndex, dim, pixelSeed) : pcg_uniform(&rs);
+  };
+  const float rectU = u(kSobolDimCdfY);
+  const float rectV = u(kSobolDimCdfX);
+  auto uv = vec2(rectU, rectV);
 
   // Uniform sampling on rectangle: uv ∈ [0,1]² maps to rectangle
   auto rectangleSample = ld.rect.edge1 * uv.x + ld.rect.edge2 * uv.y;
   auto worldPos = xfmPoint(xfm, ld.rect.position + rectangleSample);
-  ls.dir = worldPos - origin;
-  ls.dist = length(ls.dir);
-  ls.dir /= ls.dist;
 
-  // Calculate rectangle normal and area from cross product
-  auto normal = cross(ld.rect.edge1, ld.rect.edge2);
-  auto area = length(normal);
-  normal = normalize(xfmVec(xfm, normal));
+  // Direction, distance, emission cosine and solid-angle density all come from
+  // the shared leaf the hit-side deposit calls (ADR 0009). One function, so the
+  // NEE density and the density MIS weights against cannot drift.
+  const RectFrame frame = rectFrame(ld.rect, xfm);
+  const RectPointRelation rel =
+      rectRelateToPoint(ld.rect, frame, origin, worldPos);
 
-  // Apply Lambert's cosine law: radiance ∝ cos(θ) where θ is angle to normal
-  auto cosTheta = dot(normal, -ls.dir);
+  ls.dir = rel.dir;
+  ls.dist = rel.dist;
 
-  // Handle front/back face emission based on light configuration
-  if (ld.rect.side.back) {
-    if (ld.rect.side.front)
-      cosTheta = fabsf(cosTheta); // Both sides: always positive
-    else
-      cosTheta = -cosTheta; // Back only: flip to back face
-  }
-  // Front only: use cosTheta as-is (positive for front face)
-
-  if (cosTheta > 0.0f) {
+  if (rel.cosTheta > 0.0f) {
     // Lambertian radiance. cosTheta is handled through pdf below.
-    ls.radiance = ld.color * ld.rect.intensity;
-
-    // Convert area PDF to solid angle PDF for proper Monte Carlo integration
-    // Area PDF = 1 / area, Solid angle PDF = area_pdf * distance² / |cos θ|
-    float areaPdf = 1.0f / area;
-    ls.pdf = areaPdf * pow2(ls.dist) / cosTheta;
+    ls.radiance = rectRadiance(ld.rect, ld.color, rel.cosTheta)
+        * quadLightTexture(ld.rect, uv);
+    ls.pdf = rel.solidAnglePdf;
   } else {
     // No emission toward surfaces facing away from the light
     ls.radiance = vec3(0.0f);
@@ -223,12 +228,20 @@ VISRTX_DEVICE LightSample sampleRectLight(
   return ls;
 }
 
-VISRTX_DEVICE LightSample sampleRingLight(
-    const LightGPUData &ld, const mat4 &xfm, const vec3 &origin, RandState &rs)
+VISRTX_DEVICE LightSample sampleRingLight(const LightGPUData &ld,
+    const mat4 &xfm,
+    const vec3 &origin,
+    RandState &rs,
+    bool useQmc = false,
+    uint32_t sampleIndex = 0,
+    uint32_t pixelSeed = 0)
 {
   LightSample ls;
-  auto u1 = pcg_uniform(&rs);
-  auto u2 = pcg_uniform(&rs);
+  auto u = [&](uint32_t dim) {
+    return useQmc ? owenSobol(sampleIndex, dim, pixelSeed) : pcg_uniform(&rs);
+  };
+  auto u1 = u(kSobolDimCdfY);
+  auto u2 = u(kSobolDimCdfX);
 
   // Sample angle uniformly around the ring: φ ∈ [0, 2π]
   auto phi = kTwoPi * u1;
@@ -249,44 +262,25 @@ VISRTX_DEVICE LightSample sampleRingLight(
   auto localY = r * sinf(phi);
   auto samplePos = basis[0] * localX + basis[1] * localY;
 
-  // Calculate direction and distance to light sample point
-  ls.dir = xfmPoint(xfm, ld.ring.position + samplePos) - origin;
-  ls.dist = length(ls.dir);
-  ls.dir /= ls.dist;
+  // Direction, distance, cone falloff and solid-angle density from the shared
+  // leaf the hit-side deposit calls (ADR 0009) -- one function, so the visible
+  // disk shows the same falloff the illumination has and the MIS densities
+  // cannot drift.
+  const vec3 worldPos = xfmPoint(xfm, ld.ring.position + samplePos);
+  // Unit world axis via the shared leaf: cosTheta is a dot against a unit
+  // direction, so a non-unit axis would shift the cone thresholds under a
+  // scaled instance -- on this side and the hit side alike.
+  const vec3 worldAxis = ringWorldAxis(ld.ring, xfm);
+  const RingPointRelation rel =
+      ringRelateToPoint(ld.ring, worldAxis, origin, worldPos);
 
-  auto worldDirection = xfmVec(xfm, direction);
+  ls.dir = rel.dir;
+  ls.dist = rel.dist;
 
-  // Calculate spotlight-like cone attenuation
-  float spot;
-  auto cosTheta = dot(worldDirection, -ls.dir);
-  if (cosTheta < ld.ring.cosOuterAngle) {
-    // Outside cone: no illumination
-    spot = 0.0f;
-  } else if (cosTheta > ld.ring.cosInnerAngle) {
-    // Inside inner cone: full illumination
-    spot = 1.0f;
-  } else {
-    // Falloff region: smooth interpolation using smoothstep function
-    // smoothstep(t) = 3t² - 2t³ provides C¹ continuity
-    spot = (cosTheta - ld.ring.cosOuterAngle)
-        / (ld.ring.cosInnerAngle - ld.ring.cosOuterAngle);
-    spot = spot * spot * (3.0f - 2.0f * spot);
-  }
-
-  if (spot > 0.0f) {
-    if (cosTheta > 0.0f) {
-      // Lambertian radiance. cosTheta is handled through pdf below.
-      ls.radiance = ld.color * ld.ring.intensity * spot;
-
-      // Convert area PDF to solid angle PDF for proper Monte Carlo integration
-      // Ring area = π(R² - r²), so area PDF = 1 / ring_area
-      // Solid angle PDF = area_pdf * distance² / |cos θ|
-      float areaPdf = ld.ring.oneOverArea; // This is 1 / ring_area
-      ls.pdf = areaPdf * pow2(ls.dist) / cosTheta;
-    } else {
-      ls.radiance = vec3(0.0f);
-      ls.pdf = 0.0f;
-    }
+  if (rel.spot > 0.0f && rel.cosTheta > 0.0f) {
+    // Lambertian radiance. cosTheta is handled through pdf below.
+    ls.radiance = ringRadiance(ld.ring, ld.color, rel.spot);
+    ls.pdf = rel.solidAnglePdf;
   } else {
     ls.radiance = vec3(0.0f);
     ls.pdf = 0.0f;
@@ -406,6 +400,7 @@ VISRTX_DEVICE vec3 evalGeometryLightEmission(ScreenSample &ss,
   // (material/EmissionPolicy.h). Enriching this hit is what grows that set.
   const vec3 ns = dot(nsWorld, outgoingDir) < 0.0f ? -nsWorld : nsWorld;
   hit.Ng = hit.Ns = ns;
+  hit.V = outgoingDir;
   const mat3 basis = computeOrthonormalBasis(ns);
   hit.tU = basis[0];
   hit.tV = basis[1];
@@ -496,6 +491,7 @@ VISRTX_DEVICE LightSample sampleTriangleGeometryLight(const LightGPUData &ld,
       nWorld,
       -ls.dir,
       surfaceInstanceIndex);
+  ls.emitterPrim = primID;
   ls.pdf = geometryLightSolidAnglePdf(length(cross(e1o, e2o)),
       worldTriTwiceArea,
       ld.geometry.area,
@@ -558,6 +554,7 @@ VISRTX_DEVICE LightSample finishAreaLightSample(ScreenSample &ss,
   // Object-area element is 1 (orthonormal tangents); world element is
   // worldAreaScale. geometryLightSolidAnglePdf folds pick(1/totalArea) and the
   // area→solid-angle Jacobian identically to the triangle path.
+  ls.emitterPrim = primID;
   ls.pdf = geometryLightSolidAnglePdf(
       1.0f, worldAreaScale, ld.geometry.area, ls.dist, cosTheta);
   return ls;
@@ -823,17 +820,33 @@ VISRTX_DEVICE LightSample sampleHDRILight(
   return ls;
 }
 
-VISRTX_DEVICE LightSample sampleHDRILight(
-    const LightGPUData &ld, const mat4 &xfm, RandState &rs)
+template <bool FullSupport = false>
+VISRTX_DEVICE LightSample sampleHDRILight(const LightGPUData &ld,
+    const mat4 &xfm,
+    RandState &rs,
+    bool useQmc = false,
+    uint32_t sampleIndex = 0,
+    uint32_t pixelSeed = 0)
 {
   // Importance sampling using hierarchical (marginal/conditional) CDF approach
   // First sample row (y) using marginal CDF, then column (x) using conditional
-  // CDF
-  auto y =
-      inverseSampleCDF(ld.hdri.marginalCDF, ld.hdri.size.y, pcg_uniform(&rs));
-  auto x = inverseSampleCDF(ld.hdri.conditionalCDF + y * ld.hdri.size.x,
-      ld.hdri.size.x,
-      pcg_uniform(&rs));
+  // CDF. Quality NEE feeds Owen-scrambled Sobol dims 6–9, reseeded per
+  // surface bounce/transparency layer. The PCG fallback has the same draw
+  // order.
+  auto u = [&](uint32_t dim) {
+    return useQmc ? owenSobol(sampleIndex, dim, pixelSeed) : pcg_uniform(&rs);
+  };
+  // A medium has no complementary BSDF/env sample. Filtered radiance can
+  // be positive inside a black (zero-mass) texel, so mix uniform UV cells
+  // into its one light sample. Other callers retain their existing sampler.
+  constexpr float uniformFraction = .125f;
+  const bool uniform = FullSupport && pcg_uniform(&rs) < uniformFraction;
+  auto cell = [&](const float *cdf, int n, float v) {
+    return uniform ? glm::min(int(v * n), n - 1) : inverseSampleCDF(cdf, n, v);
+  };
+  const auto y = cell(ld.hdri.marginalCDF, ld.hdri.size.y, u(kSobolDimCdfY));
+  const auto *row = ld.hdri.conditionalCDF + y * ld.hdri.size.x;
+  const auto x = cell(row, ld.hdri.size.x, u(kSobolDimCdfX));
 
   auto xy = glm::uvec2(x, y);
 
@@ -843,7 +856,9 @@ VISRTX_DEVICE LightSample sampleHDRILight(
   }
 #endif
   // Add sub-pixel jitter to avoid aliasing
-  auto jitter = glm::vec2(pcg_uniform(&rs), pcg_uniform(&rs));
+  const float jitterU = u(kSobolDimCdfJitterU);
+  const float jitterV = u(kSobolDimCdfJitterV);
+  auto jitter = glm::vec2(jitterU, jitterV);
   auto uv =
       glm::clamp((glm::vec2(xy) + jitter) / glm::vec2(ld.hdri.size), 0.f, 1.f);
 
@@ -851,19 +866,38 @@ VISRTX_DEVICE LightSample sampleHDRILight(
   // uv.y ∈ [0,1] → θ ∈ [0,π], uv.x ∈ [0,1] → φ ∈ [0,2π]
   auto thetaPhi = kPi * glm::vec2(uv.y, 2.0f * (uv.x));
 
-  // pdf_ω = (L/totalL) · pdfWeight; the equirectangular sinθ jacobian is
-  // already folded into the CDF and pdfWeight, so do not re-multiply here.
-  auto radiance = sampleHDRI(ld, uv);
-  auto pdf = dot(radiance, {0.2126f, 0.7152f, 0.0722f}) * ld.hdri.pdfWeight;
+  const auto radiance = sampleHDRI(ld, uv);
 
   LightSample ls;
   // Transform spherical direction to world space
   // ld.hdri.xfm is orthogonal, so we can use right-hand multiplication
   // instead of explicitly transposing/inverting the matrix
-  ls.dir = xfmVec(xfm, sphericalCoordsToDirection(thetaPhi) * ld.hdri.xfm);
-  ls.dist = 1e20f; // Environment is effectively at infinity
+  const vec3 localDir = sphericalCoordsToDirection(thetaPhi) * ld.hdri.xfm;
   ls.radiance = radiance * ld.hdri.scale * ld.color;
-  ls.pdf = pdf;
+  if constexpr (FullSupport) {
+    const float py =
+        ld.hdri.marginalCDF[y] - (y ? ld.hdri.marginalCDF[y - 1] : 0.f);
+    const float px = row[x] - (x ? row[x - 1] : 0.f);
+    const float pdfUV = uniformFraction
+        + (1.f - uniformFraction) * px * py * float(ld.hdri.size.x)
+            * float(ld.hdri.size.y);
+    // UV -> local solid angle, then d -> normalize(A*d) in world space.
+    // A common scale cancels in |A*d|^3 / |det A|, but either cubic can
+    // overflow or underflow in float before division. Keep both in double.
+    const glm::dmat3 A(xfm);
+    const glm::dvec3 worldDir = A * glm::dvec3(localDir);
+    const double len = length(worldDir);
+    const double jacobian =
+        kTwoPi * kPi * sinf(thetaPhi.x) * fabs(glm::determinant(A));
+    ls.pdf = jacobian > 0. ? float(pdfUV * len * len * len / jacobian) : 0.f;
+    ls.dir = len > 0. ? vec3(worldDir / len) : vec3(0.f);
+    ls.dist = std::numeric_limits<float>::infinity();
+  } else {
+    // Preserve the existing surface sampling/MIS convention.
+    ls.dir = xfmVec(xfm, localDir);
+    ls.dist = 1e20f;
+    ls.pdf = dot(radiance, {0.2126f, 0.7152f, 0.0722f}) * ld.hdri.pdfWeight;
+  }
 
   return ls;
 }
@@ -876,7 +910,10 @@ VISRTX_DEVICE LightSample sampleLight(ScreenSample &ss,
     const vec3 &origin,
     DeviceObjectIndex idx,
     const mat4 &xfm,
-    DeviceObjectIndex surfaceInstanceIndex)
+    DeviceObjectIndex surfaceInstanceIndex,
+    bool useQmc = false,
+    uint32_t sampleIndex = 0,
+    uint32_t pixelSeed = 0)
 {
   auto &ld = ss.frameData->registry.lights[idx];
 
@@ -886,15 +923,19 @@ VISRTX_DEVICE LightSample sampleLight(ScreenSample &ss,
   case LightType::POINT:
     return detail::samplePointLight(ld, xfm, origin);
   case LightType::SPHERE:
-    return detail::sampleSphereLight(ld, xfm, origin, ss.rs);
+    return detail::sampleSphereLight(
+        ld, xfm, origin, ss.rs, useQmc, sampleIndex, pixelSeed);
   case LightType::RECT:
-    return detail::sampleRectLight(ld, xfm, origin, ss.rs);
+    return detail::sampleRectLight(
+        ld, xfm, origin, ss.rs, useQmc, sampleIndex, pixelSeed);
   case LightType::SPOT:
     return detail::sampleSpotLight(ld, xfm, origin);
   case LightType::RING:
-    return detail::sampleRingLight(ld, xfm, origin, ss.rs);
+    return detail::sampleRingLight(
+        ld, xfm, origin, ss.rs, useQmc, sampleIndex, pixelSeed);
   case LightType::HDRI:
-    return detail::sampleHDRILight(ld, xfm, ss.rs);
+    return detail::sampleHDRILight(
+        ld, xfm, ss.rs, useQmc, sampleIndex, pixelSeed);
   case LightType::GEOMETRY:
     return detail::sampleGeometryLight(
         ld, xfm, origin, ss, surfaceInstanceIndex);
@@ -903,6 +944,119 @@ VISRTX_DEVICE LightSample sampleLight(ScreenSample &ss,
   }
 
   return {};
+}
+
+// Historical surface pick: keep its contract with surface NEE/MIS.
+static VISRTX_DEVICE size_t pickSurfacePhysicalLight(
+    ScreenSample &ss, float &mass)
+{
+  const auto &world = ss.frameData->world;
+  const size_t n = world.numLightInstances;
+  const float u = pcg_uniform(&ss.rs);
+  if (world.totalLightPower > 0.f) {
+    const size_t i = glm::min(
+        size_t(detail::inverseSampleCDF(world.lightPickCdf, int(n), u)), n - 1);
+    mass = world.lightPickDelta[i];
+    return i;
+  }
+  mass = 1.f / float(n);
+  return glm::min(size_t(u * float(n)), n - 1);
+}
+
+// The power branch selects the first CDF end strictly above a raw PCG word
+// scaled by 2^-32. Thus ceil(F*2^32) words fall below F. Count those words,
+// not the heuristic power: a CDF plateau or a sub-grid bin can have zero
+// power-branch probability despite positive emitted radiance.
+namespace detail {
+struct MediumPowerDistribution
+{
+  const double *cdf;
+  size_t count;
+  static constexpr double words = 0x1p32;
+
+  VISRTX_DEVICE size_t sample(uint32_t word) const
+  {
+    // The final bin ends at one regardless of roundoff in the host CDF.
+    return cub::UpperBound(cdf, count - 1, double(word) / words);
+  }
+
+  VISRTX_DEVICE double mass(size_t i) const
+  {
+    const double lo = i ? ceil(fmin(1., cdf[i - 1]) * words) : 0.;
+    const double hi = i + 1 < count ? ceil(fmin(1., cdf[i]) * words) : words;
+    return (hi - lo) / words;
+  }
+};
+} // namespace detail
+
+static VISRTX_DEVICE size_t pickMediumPhysicalLight(
+    ScreenSample &ss, float &mass)
+{
+  const auto &world = ss.frameData->world;
+  const size_t n = world.numLightInstances;
+  if (n == 1 || !(world.totalLightPower > 0.f)) {
+    mass = float(1. / double(n));
+    return pcg_uniform_index(&ss.rs, n);
+  }
+  constexpr float uniformFraction = 1.f / 16.f;
+  const detail::MediumPowerDistribution power{world.lightPickCdf, n};
+  const size_t i = pcg_uniform(&ss.rs) < uniformFraction
+      ? pcg_uniform_index(&ss.rs, n)
+      : power.sample(detail::pcg_advance(&ss.rs));
+  mass = float(
+      uniformFraction / double(n) + (1. - uniformFraction) * power.mass(i));
+  return i;
+}
+
+VISRTX_DEVICE bool hasMediumAmbient(const RendererGPUData &renderer)
+{
+  return renderer.ambientIntensity > 0.f
+      && glm::any(glm::greaterThan(renderer.ambientColor, vec3(0.f)));
+}
+
+VISRTX_DEVICE bool hasMediumIncidentLight(const FrameGPUData &fd)
+{
+  return fd.world.numLightInstances || hasMediumAmbient(fd.renderer);
+}
+
+struct MediumLightSample
+{
+  LightSample light;
+  const InstanceLightGPUData *source; // null for ambient from infinity
+};
+
+// Medium continuation does not provide a complementary environment sample.
+// Pick ambient or the physical-light distribution, with the full joint PDF.
+// No surface normal, cosine factor or scene-light registration for ambient.
+VISRTX_DEVICE MediumLightSample sampleMediumLight(
+    ScreenSample &ss, const vec3 &origin)
+{
+  const auto &fd = *ss.frameData;
+  const bool physical = fd.world.numLightInstances != 0;
+  const bool ambient = hasMediumAmbient(fd.renderer);
+  const float familyMass = ambient && physical ? .5f : 1.f;
+  if (ambient && (!physical || pcg_uniform(&ss.rs) < familyMass)) {
+    const LightSample ls{
+        fd.renderer.ambientColor * fd.renderer.ambientIntensity,
+        randomDir(ss.rs),
+        std::numeric_limits<float>::infinity(),
+        familyMass * (.25f * kInvPi)};
+    return {ls, nullptr};
+  }
+  if (!physical)
+    return {};
+  float mass;
+  const auto &light = fd.world.lightInstances[pickMediumPhysicalLight(ss, mass)];
+  const auto &ld = fd.registry.lights[light.lightIndex];
+  auto ls = ld.type == LightType::HDRI
+      ? detail::sampleHDRILight<true>(ld, light.xfm, ss.rs)
+      : sampleLight(ss,
+            origin,
+            light.lightIndex,
+            light.xfm,
+            light.surfaceInstanceIndex);
+  ls.pdf *= mass * familyMass;
+  return {ls, &light};
 }
 
 } // namespace visrtx

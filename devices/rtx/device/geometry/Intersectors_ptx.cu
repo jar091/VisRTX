@@ -34,6 +34,7 @@
 #include "gpu/gpu_math.h"
 #include "gpu/gridTraversal.h"
 #include "gpu/intersectPrimitives.h"
+#include "gpu/nvdbTraversal.h"
 #include "gpu/shading_api.h"
 #include "spatial_field/CustomFieldSamplerInline.h"
 
@@ -226,21 +227,23 @@ VISRTX_DEVICE void intersectVolume()
           volumeData.bounds,
           t.lower,
           t.upper)) {
-    const auto &fieldData = ray::fieldData(frameData, volumeData);
-
-    if (box1 tRoi; rayBoxIntersection(ray::localOrigin(),
-            ray::localDirection(),
-            fieldData.roi,
-            tRoi.lower,
-            tRoi.upper)) {
-      t.lower = std::max(t.lower, tRoi.lower);
-      t.upper = std::min(t.upper, tRoi.upper);
-
-      t.lower = std::max(t.lower, ray::tmin());
-      if (t.lower < t.upper) {
-        reportIntersectionVolume(t);
-      }
+    if (volumeData.field != -1) {
+      const auto &field = ray::fieldData(frameData, volumeData);
+      box1 clip;
+      if (!rayBoxIntersection(ray::localOrigin(),
+              ray::localDirection(),
+              field.roi,
+              clip.lower,
+              clip.upper))
+        return;
+      t.lower = std::max(t.lower, clip.lower);
+      t.upper = std::min(t.upper, clip.upper);
     }
+    t.lower = std::max(t.lower, ray::tmin());
+    // Only the intersection program still has the incident trace endpoint.
+    t.upper = std::min(t.upper, ray::tmax());
+    if (t.lower < t.upper)
+      reportIntersectionVolume(t);
   }
 }
 
@@ -566,7 +569,8 @@ VISRTX_DEVICE bool crossingTest(const SamplerState &st,
     const float *isovals,
     uint32_t numIsovalues,
     float &vPrev,
-    ScreenSample &ss)
+    ScreenSample &ss,
+    double depthBase = 0.)
 {
   if (st.filter == SpatialFieldFilter::Nearest) {
     const float tMid = 0.5f * (tEntry + tExit);
@@ -585,7 +589,8 @@ VISRTX_DEVICE bool crossingTest(const SamplerState &st,
       n[crossedAxis] = 1.f;
       if (dot(n, rd) > 0.f)
         n = -n;
-      reportIntersectionIsosurface(tEntry, n, uint32_t(hitIdx));
+      reportIntersectionIsosurface(
+          float(depthBase + tEntry), n, uint32_t(hitIdx));
       return true; // front-to-back: first crossing is the nearest hit
     }
     vPrev = vCur;
@@ -610,7 +615,7 @@ VISRTX_DEVICE bool crossingTest(const SamplerState &st,
             hitT,
             hitN,
             hitIdx)) {
-      reportIntersectionIsosurface(hitT, hitN, hitIdx);
+      reportIntersectionIsosurface(float(depthBase + hitT), hitN, hitIdx);
       return true;
     }
     vPrev = vExit;
@@ -678,11 +683,7 @@ VISRTX_DEVICE bool voxelDDASegment(const IsosurfaceGeometryData &iso,
   return false;
 }
 
-// NanoVDB regular: affine world->index map, so the index-space ray is straight
-// and shares the object t. Nearest fetch rounds the index (value boundaries at
-// half-integer index planes), so shift the DDA grid bounds by -0.5. (Object
-// normal uses the index axis directly — exact for axis-aligned grids; a rotated
-// map would need the map's inverse-transpose, a follow-up.)
+// Regular NanoVDB: walk the integer knots of the trilinear interpolant.
 template <typename ValueType>
 VISRTX_DEVICE bool voxelDDASegment(const IsosurfaceGeometryData &iso,
     const SpatialFieldGPUData &field,
@@ -691,40 +692,33 @@ VISRTX_DEVICE bool voxelDDASegment(const IsosurfaceGeometryData &iso,
     const vec3 &rd,
     float t0,
     float t1,
-    ScreenSample &ss)
+    ScreenSample &ss,
+    double depthBase)
 {
   const float *const isovals = iso.isovalues;
   const uint32_t numIsovalues = iso.numIsovalues;
 
-  const auto i0 = nvdbIndexPos(st, ro);
-  const auto i1 = nvdbIndexPos(st, ro + rd);
-  Ray idxRay;
-  idxRay.org = vec3(i0[0], i0[1], i0[2]);
-  idxRay.dir = vec3(i1[0] - i0[0], i1[1] - i0[1], i1[2] - i0[2]);
-  idxRay.t.lower = t0;
-  idxRay.t.upper = t1;
-
-  const vec3 lo(
-      st.indexMin[0] - 0.5f, st.indexMin[1] - 0.5f, st.indexMin[2] - 0.5f);
-  const vec3 hi(
-      st.indexMax[0] + 0.5f, st.indexMax[1] + 0.5f, st.indexMax[2] + 0.5f);
-  const ivec3 dims(int(st.indexMax[0] - st.indexMin[0]) + 1,
-      int(st.indexMax[1] - st.indexMin[1]) + 1,
-      int(st.indexMax[2] - st.indexMin[2]) + 1);
-
-  GridTraversal trav(idxRay, dims, box3(lo, hi));
+  const auto &map = st.grid->map();
+  const glm::dvec3 world = glm::dvec3(ro) + double(t0) * glm::dvec3(rd);
+  glm::dvec3 entry, dir, lo;
+  ivec3 dims;
+  for (int a = 0; a < 3; ++a) {
+    double p = 0., d = 0.;
+    for (int j = 0; j < 3; ++j) {
+      const double m = map.mInvMatF[3 * a + j];
+      p += m * (world[j] - map.mVecF[j]);
+      d += m * rd[j];
+    }
+    entry[a] = (p - st.offsetDown[a]) * st.scale[a] + st.offsetUp[a];
+    dir[a] = d * st.scale[a]; // Jacobian, never subtract two distant points
+    lo[a] = double(st.indexMin[a]) - 1.;
+    dims[a] = int(double(st.indexMax[a]) - st.indexMin[a]) + 2;
+  }
+  // Linear includes both clamped exterior pieces, even for a one-node axis.
+  NvdbTraversal trav({t0, t1}, entry, dir, lo, glm::dvec3(dims), dims);
   if (!trav.valid())
     return false;
-
-  const float firstSpan = trav.tExit - trav.tEntry;
-  // Nearest seeds a quarter-voxel before entry (an entry-side value for the
-  // face sign-test); linear needs the EXACT entry-face value — linearCrossing
-  // consumes vPrev as vEntry == the cubic's node-0 (f0), so a pre-entry sample
-  // would corrupt the first voxel's root in every active segment.
-  float vPrev = st.filter == SpatialFieldFilter::Nearest
-      ? sampleValue(st, field, ro + (trav.tEntry - 0.25f * firstSpan) * rd)
-      : sampleValue(st, field, ro + trav.tEntry * rd);
-
+  float vPrev = sampleValue(st, field, ro + t0 * rd);
   while (trav.valid()) {
     if (crossingTest(st,
             field,
@@ -736,7 +730,8 @@ VISRTX_DEVICE bool voxelDDASegment(const IsosurfaceGeometryData &iso,
             isovals,
             numIsovalues,
             vPrev,
-            ss))
+            ss,
+            depthBase))
       return true;
     trav.next();
   }
@@ -1008,7 +1003,7 @@ VISRTX_DEVICE void marchVoxelsMacrocellSkip(const IsosurfaceGeometryData &iso,
 // cubic (linearCrossing). The fixed-step ray march below is no longer reached
 // by built-in fields. This generic form is the ray-march fallback for fields
 // without analytic voxel boundaries (e.g. custom fields); built-in fields are
-// gated to require a space-skipping grid in Isosurface::finalize.
+// gated to require a space-skipping grid in Isosurface::prepare.
 template <typename SamplerState>
 VISRTX_DEVICE void marchIsosurfaceVoxels(const IsosurfaceGeometryData &iso,
     const SpatialFieldGPUData &field,
@@ -1027,18 +1022,6 @@ VISRTX_DEVICE void marchIsosurfaceVoxels(const IsosurfaceGeometryData &iso,
 {
   // Both filters traverse the voxel-DDA now: nearest does the face test, linear
   // solves the per-voxel cubic (the fixed-step march is no longer reached).
-  marchVoxelsMacrocellSkip(iso, field, st, objRay, ss);
-}
-
-template <typename ValueType>
-VISRTX_DEVICE void marchIsosurfaceVoxels(const IsosurfaceGeometryData &iso,
-    const SpatialFieldGPUData &field,
-    const NvdbRegularSamplerState<ValueType> &st,
-    const Ray &objRay,
-    ScreenSample &ss)
-{
-  // Both filters traverse the voxel-DDA now (linear solves the per-voxel
-  // cubic).
   marchVoxelsMacrocellSkip(iso, field, st, objRay, ss);
 }
 
@@ -1065,17 +1048,13 @@ VISRTX_DEVICE void marchIsosurfaceVoxels(const IsosurfaceGeometryData &iso,
   marchVoxelsMacrocellSkip(iso, field, st, objRay, ss);
 }
 
-VISRTX_DEVICE void intersectIsosurface(const GeometryGPUData &geometryData)
+template <typename State>
+VISRTX_DEVICE void intersectIsoField(const IsosurfaceGeometryData &iso,
+    const SpatialFieldGPUData &field,
+    const State &st,
+    Ray objRay,
+    ScreenSample &ss)
 {
-  const auto &iso = geometryData.isosurface;
-  auto &ss = ray::screenSample();
-  const auto &field = ss.frameData->registry.fields[iso.field];
-
-  Ray objRay;
-  objRay.org = ray::localOrigin();
-  objRay.dir = ray::localDirection();
-  objRay.t.lower = ray::tmin();
-  objRay.t.upper = ray::tmax();
 
   // Limit the march to this brick (one BVH primitive == one active-region
   // brick) so its DDA walks only its own macrocells; the BVH has already culled
@@ -1100,6 +1079,199 @@ VISRTX_DEVICE void intersectIsosurface(const GeometryGPUData &geometryData)
   if (!(objRay.t.lower < objRay.t.upper))
     return;
 
+  marchIsosurfaceVoxels(iso, field, st, objRay, ss);
+}
+
+// Nearest values change only at half-integer index faces. Score the values
+// on both sides of each face without sampling a rounded span midpoint.
+template <typename T>
+VISRTX_DEVICE bool nearestNvdbFaces(const IsosurfaceGeometryData &iso,
+    const NvdbRegularSamplerState<T> &st,
+    glm::dvec3 org,
+    glm::dvec3 dir,
+    double begin,
+    double end,
+    double depthBase)
+{
+  ivec3 cell, step, lo, hi;
+  glm::dvec3 times;
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  auto faceTime = [&](int a, int voxel, int direction) {
+    return (double(voxel) + .5 * direction - org[a]) / dir[a];
+  };
+  auto nextFace = [&](int a) {
+    return step[a] && cell[a] != (step[a] > 0 ? hi[a] : lo[a])
+        ? faceTime(a, cell[a], step[a])
+        : inf;
+  };
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = int(st.indexMin[a]);
+    hi[a] = int(st.indexMax[a]);
+    step[a] = (dir[a] > 0.) - (dir[a] < 0.);
+    const double atBegin = floor(fma(begin, dir[a], org[a]) + .5);
+    cell[a] = int(fmin(fmax(atBegin, double(lo[a])), double(hi[a])));
+    // Use the same face times for ownership and for stepping. The voxel
+    // selected by floor may be on the far side of an entry tie or roundoff.
+    if (step[a] && cell[a] != (step[a] > 0 ? lo[a] : hi[a])
+        && faceTime(a, cell[a], -step[a]) >= begin)
+      cell[a] -= step[a];
+    times[a] = nextFace(a);
+  }
+
+  auto value = [&] {
+    return st.accessor.getValue(nanovdb::Coord(cell.x, cell.y, cell.z));
+  };
+  float previous = value();
+  while (true) {
+    int axis = times.y < times.x ? 1 : 0;
+    if (times.z < times[axis])
+      axis = 2;
+    const double t = times[axis];
+    if (!(t <= end))
+      return false;
+    for (int a = 0; a < 3; ++a) {
+      if (times[a] == t) {
+        cell[a] += step[a];
+        times[a] = nextFace(a);
+      }
+    }
+    const float current = value();
+    if (t >= begin) {
+      for (uint32_t i = 0; i < iso.numIsovalues; ++i) {
+        const float iv = iso.isovalues[i];
+        if ((previous < iv) != (current < iv)) {
+          nanovdb::Vec3f indexNormal(0.f);
+          indexNormal[axis] = float(-step[axis]);
+          const auto n = st.grid->indexToWorldGradF(indexNormal);
+          const vec3 normal(glm::normalize(glm::dvec3(n[0], n[1], n[2])));
+          reportIntersectionIsosurface(float(depthBase + t), normal, i);
+          return true;
+        }
+      }
+    }
+    previous = current;
+  }
+}
+
+template <typename T>
+VISRTX_DEVICE void intersectNearestNvdb(const IsosurfaceGeometryData &iso,
+    const SpatialFieldGPUData &field,
+    const NvdbRegularSamplerState<T> &st,
+    const Ray &ray,
+    bool local,
+    double begin,
+    double end)
+{
+  const glm::dvec3 worldDir(ray.dir);
+  const glm::dvec3 worldEntry = glm::dvec3(ray.org) + begin * worldDir;
+  const auto &map = st.grid->map();
+  glm::dvec3 indexEntry, indexDir;
+  for (int a = 0; a < 3; ++a) {
+    double p = 0., d = 0.;
+    for (int j = 0; j < 3; ++j) {
+      const double m = map.mInvMatF[3 * a + j];
+      p += m * (worldEntry[j] - map.mVecF[j]);
+      d += m * worldDir[j];
+    }
+    indexEntry[a] = (p - st.offsetDown[a]) * st.scale[a] + st.offsetUp[a];
+    indexDir[a] = d * st.scale[a];
+  }
+  const auto &g = field.grid;
+  const glm::dvec3 lo(g.objectBounds.lower);
+  const glm::dvec3 width = glm::dvec3(g.objectBounds.upper) - lo;
+  NvdbIsoTraversal mc(0.,
+      end - begin,
+      worldEntry,
+      worldDir,
+      lo,
+      width,
+      g.dims,
+      local,
+      g.nvdbUnionCell);
+  // The apron includes both voxels at a shared face. Test that face in
+  // either adjoining active span, but never extend the clipped interval.
+  for (; mc.valid(); mc.next()) {
+    const auto vr = g.valueRanges[mc.cellIndex];
+    for (uint32_t i = 0; i < iso.numIsovalues; ++i) {
+      if (iso.isovalues[i] >= vr.lower && iso.isovalues[i] <= vr.upper) {
+        if (nearestNvdbFaces(
+                iso, st, indexEntry, indexDir, mc.tEntry, mc.tExit, begin))
+          return;
+        break;
+      }
+    }
+  }
+}
+
+// Clip before narrowing t: a distant ray's whole brick can fit between
+// consecutive FP32 depths. Only the reported OptiX depth must be absolute.
+template <typename T>
+VISRTX_DEVICE void intersectIsoField(const IsosurfaceGeometryData &iso,
+    const SpatialFieldGPUData &field,
+    const NvdbRegularSamplerState<T> &st,
+    Ray ray,
+    ScreenSample &ss)
+{
+  double begin = ray.t.lower, end = ray.t.upper;
+  const auto &brick = iso.brickBounds[ray::primID()];
+  for (int a = 0; a < 3; ++a) {
+    const double lo = fmaxf(brick.lower[a], field.roi.lower[a]);
+    const double hi = fminf(brick.upper[a], field.roi.upper[a]);
+    if (lo > hi)
+      return;
+    const double o = ray.org[a], d = ray.dir[a];
+    if (d == 0.) {
+      if (o < lo || o > hi)
+        return;
+    } else {
+      const double t0 = (lo - o) / d, t1 = (hi - o) / d;
+      begin = fmax(begin, fmin(t0, t1));
+      end = fmin(end, fmax(t0, t1));
+    }
+  }
+  if (!(begin < end))
+    return;
+  Ray clipped = ray;
+  clipped.t = {float(begin), float(end)};
+  const bool local =
+      field.grid.nvdbUnionCell && nvdbRayFitsApron(clipped, field.grid);
+  if (st.filter == SpatialFieldFilter::Nearest) {
+    intersectNearestNvdb(iso, field, st, ray, local, begin, end);
+    return;
+  }
+  ray.org = vec3(glm::dvec3(ray.org) + begin * glm::dvec3(ray.dir));
+  ray.t = {0.f, float(end - begin)};
+  // Baked neighbour stencils overlap at a shared face. Both active segments
+  // test the face; never extend through a brick or the clipped ROI.
+  NvdbTraversal mc(ray, field.grid, local);
+  for (; mc.valid(); mc.next()) {
+    const auto vr = field.grid.valueRanges[mc.cellIndex];
+    for (uint32_t i = 0; i < iso.numIsovalues; ++i) {
+      if (iso.isovalues[i] >= vr.lower && iso.isovalues[i] <= vr.upper) {
+        if (voxelDDASegment(iso,
+                field,
+                st,
+                ray.org,
+                ray.dir,
+                mc.tEntry,
+                mc.tExit,
+                ss,
+                begin))
+          return;
+        break;
+      }
+    }
+  }
+}
+
+VISRTX_DEVICE void intersectIsosurface(const GeometryGPUData &geometryData)
+{
+  const auto &iso = geometryData.isosurface;
+  auto &ss = ray::screenSample();
+  const auto &field = ss.frameData->registry.fields[iso.field];
+  const Ray objRay{
+      ray::localOrigin(), ray::localDirection(), {ray::tmin(), ray::tmax()}};
+
   // Dispatch once on the concrete field sampler; the marcher calls the shared
   // sampleValue/sampleNormal, resolved by ADL on the state type.
   VolumeSamplingState st;
@@ -1107,7 +1279,7 @@ VISRTX_DEVICE void intersectIsosurface(const GeometryGPUData &geometryData)
 #define X(ENTRY, MEMBER, INIT_FN)                                              \
   case SbtCallableEntryPoints::ENTRY:                                          \
     INIT_FN(st.MEMBER, &field);                                                \
-    marchIsosurfaceVoxels(iso, field, st.MEMBER, objRay, ss);                  \
+    intersectIsoField(iso, field, st.MEMBER, objRay, ss);                      \
     return;
     VISRTX_ISOSURFACE_FIELD_VARIANTS
 #undef X
@@ -1117,7 +1289,7 @@ VISRTX_DEVICE void intersectIsosurface(const GeometryGPUData &geometryData)
     // optixDirectCall). The generic marchIsosurfaceVoxels falls back to the
     // fixed-step ray march.
     initSamplerState(st, field);
-    marchIsosurfaceVoxels(iso, field, st, objRay, ss);
+    intersectIsoField(iso, field, st, objRay, ss);
     return;
   default:
     return; // unsupported field type
@@ -1165,6 +1337,124 @@ VISRTX_GLOBAL void __intersection__()
     intersectGeometry();
   else
     intersectVolume();
+}
+
+// Analytic area-light proxy intersection (ADR 0009) //////////////////////////
+
+// Separate entry point rather than a case inside intersectGeometry(): a proxy
+// has no Surface and no Material, so ray::surfaceData() -- which
+// intersectGeometry() calls before dispatching -- would index the
+// surface-instance array with a proxy's instID and read garbage.
+//
+// The proxy primitive index selects the proxy record; everything else is read
+// from the light itself, so a proxy cannot drift from what NEE samples.
+VISRTX_GLOBAL void __intersection__lightProxy()
+{
+  const auto &ss = ray::screenSample();
+  const auto &frameData = *ss.frameData;
+  const auto &world = frameData.world;
+
+  const uint32_t proxyID = ray::primID();
+  if (proxyID >= world.numLightProxies)
+    return;
+
+  const LightProxyGPUData &proxy = world.lightProxies[proxyID];
+  const LightGPUData &ld = frameData.registry.lights[proxy.lightIndex];
+
+  // `visible` gates CAMERA rays only. Resolved here, per primitive, so toggling
+  // it never rebuilds an acceleration structure. Reflection/GI rays carry the
+  // hidden bit too and are unaffected.
+  if (!ld.visible
+      && (optixGetRayVisibilityMask() & VISRTX_MASK_LIGHT_PROXY_HIDDEN) == 0) {
+    return;
+  }
+
+  // The proxy AABB is in world space and the BLAS instance is identity, so the
+  // object-space ray here IS the world ray. Each light is transformed by its
+  // own instance transform -- the same xfm the NEE sampler uses.
+  const vec3 org = ray::localOrigin();
+  const vec3 dir = ray::localDirection();
+
+  if (ld.type == LightType::RECT) {
+    RectLightGPUData worldRect = ld.rect;
+    worldRect.position = xfmPoint(proxy.xfm, ld.rect.position);
+    worldRect.edge1 = xfmVec(proxy.xfm, ld.rect.edge1);
+    worldRect.edge2 = xfmVec(proxy.xfm, ld.rect.edge2);
+
+    const RectIntersection isect = intersectRect(worldRect, org, dir);
+    if (!isect.hit)
+      return;
+
+    // Cull from the non-emitting side using the SAME side predicate AND the
+    // same world-normal leaf NEE uses, so "which side is lit" cannot be
+    // answered two ways. A front-only light seen from behind is IGNORED rather
+    // than reported black, so it cannot occlude anything behind it.
+    //
+    // worldRect already carries transformed edges, so the identity transform
+    // here yields exactly the normal rectFrame() derives on the NEE side.
+    const vec3 normal = rectFrame(worldRect, mat4(1.0f)).worldNormal;
+    // rectEmissionCosTheta takes the direction from the shaded point TO the
+    // light, which is the ray direction (normalized).
+    const float cosTheta =
+        rectEmissionCosTheta(worldRect, normal, normalize(dir));
+    if (!(cosTheta > 0.0f))
+      return;
+
+    optixReportIntersection(isect.t,
+        HIT_KIND_FRONT,
+        bit_cast<uint32_t>(isect.uv.x),
+        bit_cast<uint32_t>(isect.uv.y),
+        proxyID);
+  } else if (ld.type == LightType::RING) {
+    const vec3 axis = ringWorldAxis(ld.ring, proxy.xfm);
+
+    // Solved in the light's object frame, so a scaled or sheared instance is
+    // hit exactly where NEE samples it.
+    const RingIntersection isect =
+        intersectRing(ld.ring, proxy.worldToObject, org, dir);
+    if (!isect.hit)
+      return;
+
+    // Cull where the ring does not emit -- behind the disk, or outside the
+    // cone.
+    //
+    // Evaluated at the HIT POINT via the shared leaf, not from the ray
+    // direction: the cone angle varies across the disk, so the ray direction
+    // answers for the wrong emitting point and would cull visible parts of a
+    // narrow-cone ring (and keep parts NEE considers dark).
+    const vec3 hitPoint = org + isect.t * dir;
+    const RingPointRelation rel =
+        ringRelateToPoint(ld.ring, axis, org, hitPoint);
+    if (!(rel.cosTheta > 0.0f))
+      return;
+    if (!(rel.spot > 0.0f))
+      return;
+
+    optixReportIntersection(isect.t,
+        HIT_KIND_FRONT,
+        bit_cast<uint32_t>(isect.radius),
+        bit_cast<uint32_t>(0.0f),
+        proxyID);
+  } else if (ld.type == LightType::SPHERE) {
+    const SphereIntersection isect =
+        intersectSphereLight(ld.sphere, proxy.worldToObject, org, dir);
+    if (!isect.hit)
+      return;
+
+    // From inside the light NEE samples every direction, so continuation rays
+    // must hit it from there too. A camera inside the light looks out of it.
+    if (sphereContains(ld.sphere, xfmPoint(proxy.worldToObject, org))
+        && (optixGetRayVisibilityMask() & VISRTX_MASK_LIGHT_PROXY_HIDDEN)
+            == 0) {
+      return;
+    }
+
+    optixReportIntersection(isect.t,
+        HIT_KIND_FRONT,
+        bit_cast<uint32_t>(0.0f),
+        bit_cast<uint32_t>(0.0f),
+        proxyID);
+  }
 }
 
 } // namespace visrtx

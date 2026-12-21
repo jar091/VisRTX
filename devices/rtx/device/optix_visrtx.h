@@ -31,8 +31,8 @@
 
 #pragma once
 
+#include "geometry/GeometryPreparation.h"
 #include "gpu/gpu_objects.h"
-#include "utility/DeferredArrayUploadBuffer.h"
 #include "utility/DeviceObjectArray.h"
 
 // helium
@@ -40,6 +40,7 @@
 // anari
 #include <anari/anari_cpp.hpp>
 // optix
+#include <helium/utility/IntrusivePtr.h>
 #include <helium/utility/TimeStamp.h>
 #include <optix.h>
 #include <optix_stubs.h>
@@ -50,13 +51,16 @@
 #include "mdl/Logger.h"
 #include "mdl/MaterialRegistry.h"
 #include "mdl/SamplerRegistry.h"
+#include "utility/TaskExecutor.h"
 #endif // defined(USE_MDL)
 // std
+#include <atomic>
 #include <filesystem>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef OPAQUE
@@ -154,6 +158,8 @@ VISRTX_ANARI_TYPEFOR_SPECIALIZATION(visrtx::box3, ANARI_FLOAT32_BOX3);
 namespace visrtx {
 
 struct Object;
+struct Geometry;
+struct Array;
 struct MDL;
 
 struct ptx_blob
@@ -165,6 +171,10 @@ struct ptx_blob
 struct DeviceGlobalState : public helium::BaseGlobalDeviceState
 {
   anari::Device anariDevice{nullptr};
+
+  // A failed last-public-release copy leaves application memory unavailable.
+  // Cached GPU pointers cannot be repaired safely: only cleanup is permitted.
+  std::atomic<bool> arrayPrivatizationFailed{false};
 
   CUcontext cudaContext;
   CUstream stream;
@@ -214,8 +224,6 @@ struct DeviceGlobalState : public helium::BaseGlobalDeviceState
     helium::TimeStamp lastTLASChange{0};
   } objectUpdates;
 
-  DeferredArrayUploadBuffer uploadBuffer;
-
   struct DeviceObjectRegistry
   {
     DeviceObjectArray<SamplerGPUData> samplers;
@@ -225,6 +233,8 @@ struct DeviceGlobalState : public helium::BaseGlobalDeviceState
     DeviceObjectArray<LightGPUData> lights;
     DeviceObjectArray<SpatialFieldGPUData> fields;
     DeviceObjectArray<VolumeGPUData> volumes;
+
+    cudaError_t upload(PreparationStream &stream);
   } registry;
 
   // MDL
@@ -234,17 +244,12 @@ struct DeviceGlobalState : public helium::BaseGlobalDeviceState
     libmdl::Core core;
     mdl::MaterialRegistry materialRegistry;
     mdl::SamplerRegistry samplerRegistry;
+    // Declared last so it is destroyed first: its thread is joined before the
+    // registry and Core it serializes are torn down (ADR 0009 teardown order).
+    TaskExecutor coordinator;
 
-    MDL(DeviceGlobalState *deviceState)
-        : core(new mdl::Logger(deviceState)),
-          materialRegistry(&core),
-          samplerRegistry(&core, deviceState)
-    {}
-    MDL(DeviceGlobalState *deviceState, mi::neuraylib::INeuray *neuray)
-        : core(neuray),
-          materialRegistry(&core),
-          samplerRegistry(&core, deviceState)
-    {}
+    MDL(DeviceGlobalState *deviceState);
+    MDL(DeviceGlobalState *deviceState, mi::neuraylib::INeuray *neuray);
   };
   std::optional<MDL> mdl;
 #endif // defined(USE_MDL)
@@ -269,9 +274,16 @@ struct DeviceGlobalState : public helium::BaseGlobalDeviceState
 
   DeviceGlobalState(ANARIDevice d);
   ~DeviceGlobalState() override;
+
+  // The scene-update stream: geometry preparation, BVH builds, registry and
+  // world-table uploads.
+  PreparationStream preparationStream;
+  // Declared last so it is destroyed first: the geometries it still holds are
+  // released while the registry and the stream above are alive.
+  GeometryPreparation preparation{preparationStream};
 };
 
-void buildOptixBVH(std::vector<OptixBuildInput> buildInput,
+bool buildOptixBVH(std::vector<OptixBuildInput> buildInput,
     DeviceBuffer &bvh,
     OptixTraversableHandle &traversable,
     box3 &bounds,

@@ -34,6 +34,7 @@
 #include <driver_functions.h>
 #include <driver_types.h>
 #include <texture_types.h>
+#include "CudaRGBExpansion.h"
 #include "utility/AnariTypeHelpers.h"
 
 namespace visrtx {
@@ -92,16 +93,6 @@ void makeCudaArrayFloat(
   cudaMemcpy3D(&p);
 }
 
-void makeCudaArray(cudaArray_t &cuArray, const Array &array, uint32_t size)
-{
-  makeCudaArray(cuArray, array, uvec3(size, 1, 1));
-}
-
-void makeCudaArray(cudaArray_t &cuArray, const Array &array, uvec2 size)
-{
-  makeCudaArray(cuArray, array, uvec3(size, 1));
-}
-
 namespace {
 
 // IEEE-754 half-precision encoding of 1.0 (FLOAT16 is stored as raw uint16_t).
@@ -111,11 +102,11 @@ constexpr uint16_t kHalfOne = 0x3C00;
 // padding the added alpha so it samples as opaque/1.0. This is the only data
 // transform applied to a texture; every other format is copied verbatim.
 template <typename T>
-static void expandRGBtoRGBA(const Array &array, void *dstRaw, T pad)
+static void expandRGBtoRGBA(
+    const void *srcRaw, size_t texels, void *dstRaw, T pad)
 {
-  const T *src = static_cast<const T *>(array.data());
+  const T *src = static_cast<const T *>(srcRaw);
   T *dst = static_cast<T *>(dstRaw);
-  const size_t texels = array.totalSize();
   for (size_t i = 0; i < texels; ++i) {
     dst[4 * i + 0] = src[3 * i + 0];
     dst[4 * i + 1] = src[3 * i + 1];
@@ -130,8 +121,8 @@ static void expandRGBtoRGBA(const Array &array, void *dstRaw, T pad)
 // does sRGB->linear). The sole transform is 3->4 channel expansion, which CUDA
 // forces. Integer arrays are read back with normalized read mode, so keeping
 // them at native depth (not promoted to float) is both correct and compact.
-static void buildNativeCudaArray(
-    cudaArray_t &cuArray, const Array &array, uvec3 size)
+static cudaError_t buildNativeCudaArray(
+    cudaArray_t &cuArray, const Array &array, uvec3 size, size_t offset)
 {
   const ANARIDataType format = array.elementType();
   const int nc = numANARIChannels(format);
@@ -141,6 +132,22 @@ static void buildNativeCudaArray(
       ? cudaChannelFormatKindFloat
       : cudaChannelFormatKindUnsigned;
   const int storedNc = (nc == 3) ? 4 : nc;
+  if (nc == 0 || size.x == 0 || size.y == 0 || size.z == 0)
+    return cudaErrorInvalidValue;
+
+  // Prefer host storage when present: its internal GPU copy may be stale.
+  const void *data = array.dataHost();
+  cudaMemcpyKind copyKind = cudaMemcpyHostToDevice;
+  if (!data) {
+    data = array.dataGPU();
+    // RGB expansion launches on this device; foreign pointers are unsafe
+    // without explicitly configured peer access. Reject them before any copy.
+    if (getPointerAddressSpace(data) == AddressSpace::FOREIGN)
+      return cudaErrorInvalidDevicePointer;
+    copyKind = cudaMemcpyDeviceToDevice;
+  }
+  if (!data)
+    return cudaErrorInvalidValue;
 
   if (!cuArray) {
     auto desc = cudaCreateChannelDesc(storedNc >= 1 ? bits : 0,
@@ -148,31 +155,51 @@ static void buildNativeCudaArray(
         storedNc >= 3 ? bits : 0,
         storedNc >= 4 ? bits : 0,
         kind);
-    cudaMalloc3DArray(&cuArray,
+    const auto error = cudaMalloc3DArray(&cuArray,
         &desc,
-        make_cudaExtent(size.x, size.y, size.z <= 1 ? 0 : size.z));
+        make_cudaExtent(size.x, size.y, size.z <= 1 ? 0 : size.z),
+        nc == 3 && copyKind == cudaMemcpyDeviceToDevice
+            ? cudaArraySurfaceLoadStore
+            : cudaArrayDefault);
+    if (error != cudaSuccess)
+      return error;
   }
 
-  // Expand RGB->RGBA when needed; otherwise copy the host data straight in.
+  // Expand RGB in its source address space; CUDA inputs never need a download.
   std::vector<uint8_t> staging;
-  const void *src = array.data();
+  const void *src =
+      static_cast<const uint8_t *>(data) + offset * anari::sizeOf(format);
   size_t srcChannels = size_t(nc);
   if (nc == 3) {
-    staging.resize(array.totalSize() * 4 * compBytes);
+    const size_t texels = array.totalSize();
+    const size_t bytes = texels * 4 * compBytes;
+    const bool onDevice = copyKind == cudaMemcpyDeviceToDevice;
+    // Surface writes fill the final array; only host input needs staging.
+    if (!onDevice)
+      staging.resize(bytes);
+    void *dst = staging.data();
+
+    const auto expand = [&](auto pad) {
+      using T = decltype(pad);
+      if (onDevice)
+        return expandRGBtoRGBADevice(static_cast<const T *>(src), cuArray, pad);
+      expandRGBtoRGBA<T>(src, texels, dst, pad);
+      return cudaSuccess;
+    };
+    cudaError_t error;
     if (isFloat32(format))
-      expandRGBtoRGBA<float>(array, staging.data(), 1.0f);
+      error = expand(1.0f);
     else if (isFloat16(format))
-      expandRGBtoRGBA<uint16_t>(array, staging.data(), kHalfOne);
+      error = expand(kHalfOne);
     else if (compBytes == 4)
-      expandRGBtoRGBA<uint32_t>(
-          array, staging.data(), std::numeric_limits<uint32_t>::max());
+      error = expand(std::numeric_limits<uint32_t>::max());
     else if (compBytes == 2)
-      expandRGBtoRGBA<uint16_t>(
-          array, staging.data(), std::numeric_limits<uint16_t>::max());
+      error = expand(std::numeric_limits<uint16_t>::max());
     else
-      expandRGBtoRGBA<uint8_t>(
-          array, staging.data(), std::numeric_limits<uint8_t>::max());
-    src = staging.data();
+      error = expand(std::numeric_limits<uint8_t>::max());
+    if (error != cudaSuccess || onDevice)
+      return error;
+    src = dst;
     srcChannels = 4;
   }
 
@@ -184,15 +211,16 @@ static void buildNativeCudaArray(
       size.x,
       size.y);
   p.extent = make_cudaExtent(size.x, size.y, size.z < 1 ? 1 : size.z);
-  p.kind = cudaMemcpyHostToDevice;
-  cudaMemcpy3D(&p);
+  p.kind = copyKind;
+  return cudaMemcpy3D(&p);
 }
 
 } // namespace
 
-void makeCudaArray(cudaArray_t &cuArray, const Array &array, uvec3 size)
+cudaError_t makeCudaArray(
+    cudaArray_t &cuArray, const Array &array, uvec3 size, size_t offset)
 {
-  buildNativeCudaArray(cuArray, array, size);
+  return buildNativeCudaArray(cuArray, array, size, offset);
 }
 
 cudaTextureObject_t makeCudaTextureObject(cudaArray_t cuArray,
@@ -235,15 +263,15 @@ cudaTextureObject_t makeCudaTextureObject(cudaArray_t cuArray,
   return retval;
 }
 
-void makeCudaCompressedTextureArray(cudaArray_t &cuArray,
+cudaError_t makeCudaCompressedTextureArray(cudaArray_t &cuArray,
     const uvec2 &size,
-    const Array &array,
+    const void *data,
+    size_t bytes,
     const cudaChannelFormatKind channelFormatKind)
 {
-  assert(!cuArray);
-
-  const ANARIDataType format = array.elementType();
-  assert(format == ANARI_UINT8 || format == ANARI_INT8);
+  // Callers free any previous allocation first.
+  if (cuArray || !data || size.x == 0 || size.y == 0)
+    return cudaErrorInvalidValue;
 
   // Create CUDA texture //
   cudaChannelFormatDesc desc;
@@ -349,33 +377,39 @@ void makeCudaCompressedTextureArray(cudaArray_t &cuArray,
   }
   default:
     // Unknown format type
-    return;
+    return cudaErrorInvalidValue;
   };
 
-  if (blockWidth == 0 || bytesPerBlock == 0) {
-    return;
-  }
-
-  uint32_t widthInBlocks = (size.x + blockWidth - 1) / blockWidth;
-  uint32_t heightInBlocks = (size.y + blockWidth - 1) / blockWidth;
+  const size_t widthInBlocks = (size_t(size.x) + blockWidth - 1) / blockWidth;
+  const size_t heightInBlocks = (size_t(size.y) + blockWidth - 1) / blockWidth;
+  if (bytes < widthInBlocks * heightInBlocks * bytesPerBlock)
+    return cudaErrorInvalidValue;
 
   // Make sure the 3rd component is 0 so we allocate a 2D array. If 1 we
   // allocate a 3D array of depth 1 which is not the same and will not work with
   // the texture object.
-  cudaMalloc3DArray(&cuArray, &desc, make_cudaExtent(size.x, size.y, 0));
-  // cudaMalloc3DArray(&cuArray, &desc, make_cudaExtent(size.x, size.y, 0));
+  auto error =
+      cudaMalloc3DArray(&cuArray, &desc, make_cudaExtent(size.x, size.y, 0));
+  if (error != cudaSuccess)
+    return error;
 
   cudaMemcpy3DParms p = {};
   p.dstArray = cuArray;
-  p.srcPtr = make_cudaPitchedPtr(const_cast<void *>(array.data()),
+  p.srcPtr = make_cudaPitchedPtr(const_cast<void *>(data),
       widthInBlocks * bytesPerBlock,
       widthInBlocks,
       heightInBlocks);
   // Compare to the extent above, we want the 3rd component to be 1 here so we
   // copy a full slice of data.
   p.extent = make_cudaExtent(size.x, size.y, 1); // extent;
-  p.kind = cudaMemcpyHostToDevice;
-  cudaMemcpy3D(&p);
+  // Host data or app-provided device memory.
+  p.kind = cudaMemcpyDefault;
+  error = cudaMemcpy3D(&p);
+  if (error != cudaSuccess) {
+    cudaFreeArray(cuArray);
+    cuArray = {};
+  }
+  return error;
 }
 
 cudaTextureObject_t makeCudaCompressedTextureObject(cudaArray_t cuArray,

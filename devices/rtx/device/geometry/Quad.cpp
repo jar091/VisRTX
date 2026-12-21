@@ -30,10 +30,18 @@
  */
 
 #include "Quad.h"
+#include "geometry/AuthoredTangent.h"
 
 namespace visrtx {
 
-Quad::Quad(DeviceGlobalState *d) : Geometry(d), m_index(this), m_vertex(this) {}
+Quad::Quad(DeviceGlobalState *d) : Geometry(d), m_index(this), m_vertex(this)
+{
+  declarePreparationParameters({"primitive.index",
+      "vertex.position",
+      "vertex.normal",
+      "vertex.tangent",
+      "cullBackfaces"});
+}
 
 Quad::~Quad() = default;
 
@@ -43,33 +51,46 @@ void Quad::commitParameters()
   m_index = getParamObject<Array1D>("primitive.index");
   m_vertex = getParamObject<Array1D>("vertex.position");
   m_vertexNormal = getParamObject<Array1D>("vertex.normal");
+  m_vertexTangent = getParamObject<Array1D>("vertex.tangent");
   m_cullBackfaces = getParam<bool>("cullBackfaces", false);
   commitAttributes("vertex.", m_vertexAttributes);
 }
 
-void Quad::finalize()
+bool Quad::prepare()
 {
   if (!m_vertex) {
     reportMessage(ANARI_SEVERITY_WARNING,
         "missing required parameter 'vertex.position' on quad geometry");
-    return;
+    return false;
   }
 
   if (!m_index && m_vertex->size() % 4 != 0) {
     reportMessage(ANARI_SEVERITY_ERROR,
         "'vertex.position' on quad geometry is a non-multiple of 4"
         " without 'primitive.index' present");
-    return;
+    return false;
   }
 
   reportMessage(ANARI_SEVERITY_DEBUG,
       "finalizing %s quad geometry",
       m_index ? "indexed" : "soup");
 
-  generateIndices();
+  if (!generateIndices())
+    return false;
+
+  if (m_vertexTangent && m_vertex->size() != m_vertexTangent->size()) {
+    reportMessage(ANARI_SEVERITY_WARNING,
+        "'vertex.tangent' on quad geometry not the same size as "
+        "'vertex.position' (%zu) vs. (%zu)",
+        m_vertexTangent->size(),
+        m_vertex->size());
+  }
+  prepareTangentArray(
+      this, m_vertexTangent, m_vertexTangentFinalized, "vertex.tangent");
+
   m_vertexBufferPtr = (CUdeviceptr)m_vertex->beginAs<vec3>(AddressSpace::GPU);
 
-  upload();
+  return true;
 }
 
 bool Quad::isValid() const
@@ -88,8 +109,8 @@ void Quad::populateBuildInput(OptixBuildInput &buildInput) const
 
   buildInput.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
   buildInput.triangleArray.indexStrideInBytes = sizeof(uvec3);
-  buildInput.triangleArray.numIndexTriplets = m_indices.size();
-  buildInput.triangleArray.indexBuffer = (CUdeviceptr)m_indices.dataDevice();
+  buildInput.triangleArray.numIndexTriplets = m_numTriangles;
+  buildInput.triangleArray.indexBuffer = (CUdeviceptr)m_indices.ptrAs<uvec3>();
 
   static uint32_t buildInputFlags[1] = {0};
 
@@ -109,39 +130,26 @@ GeometryGPUData Quad::gpuData() const
 
   auto &quad = retval.quad;
   quad.vertices = m_vertex->beginAs<vec3>(AddressSpace::GPU);
-  quad.indices = m_indices.dataDevice();
+  quad.indices = m_indices.ptrAs<uvec3>();
   quad.vertexNormals = m_vertexNormal
       ? m_vertexNormal->beginAs<vec3>(AddressSpace::GPU)
       : nullptr;
+  quad.vertexTangents =
+      resolveTangentPtr(m_vertexTangent, m_vertexTangentFinalized);
   quad.cullBackfaces = m_cullBackfaces;
   populateAttributeDataSet(m_vertexAttributes, quad.vertexAttr);
 
   return retval;
 }
 
-void Quad::generateIndices()
+bool Quad::generateIndices()
 {
-  if (m_index) {
-    size_t numIndices = 2 * m_index->size();
-    m_indices.resize(numIndices);
-    auto *indicesIn = (const uvec4 *)m_index->dataAs<uvec4>(AddressSpace::HOST);
-    auto *indicesOut = m_indices.dataHost();
-    for (size_t i = 0; i < m_index->size(); i++) {
-      auto idx = indicesIn[i];
-      indicesOut[2 * i + 0] = uvec3(idx.x, idx.y, idx.w);
-      indicesOut[2 * i + 1] = uvec3(idx.z, idx.w, idx.y);
-    }
-  } else {
-    size_t numQuad = m_vertex->size() / 4;
-    m_indices.resize(2 * numQuad);
-    auto *indicesOut = m_indices.dataHost();
-    for (size_t i = 0; i < numQuad; i++) {
-      indicesOut[2 * i + 0] = uvec3(4 * i) + uvec3(0, 1, 3);
-      indicesOut[2 * i + 1] = uvec3(4 * i) + uvec3(2, 3, 1);
-    }
-  }
-
-  m_indices.upload();
+  const size_t n = m_index ? m_index->size() : m_vertex->size() / 4;
+  m_numTriangles = 2 * n;
+  return generateQuadIndices(this,
+      m_index ? m_index->beginAs<uvec4>(AddressSpace::GPU) : nullptr,
+      n,
+      m_indices);
 }
 
 } // namespace visrtx

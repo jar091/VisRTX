@@ -53,9 +53,10 @@ VISRTX_HOST_DEVICE float pickLuminance(const vec3 &c)
 // maps to roughly A * |det|^(2/3) in world space. Exact under uniform scale;
 // an approximation under shear/non-uniform scale. For Geometry Lights this only
 // shifts Pick Power (variance): the sampled pdf is corrected exactly at sample
-// time via worldAreaScale. Analytic sphere/rect/ring samplers use object-space
-// area with no transform Jacobian, so there the approximation is uncorrected
-// (documented in sampleSphereLight).
+// time via worldAreaScale, and that of sphere lights by the Jacobian in
+// sphereSolidAnglePdf. Analytic rect/ring samplers use object-space area with no
+// transform Jacobian, so there the approximation is uncorrected (documented in
+// lightGeometry.h).
 VISRTX_HOST_DEVICE float affineAreaScale(const mat4 &xfm)
 {
   const float det = glm::abs(glm::determinant(mat3(xfm)));
@@ -89,8 +90,9 @@ VISRTX_HOST_DEVICE float lightPickPower(
     const float area =
         detail::affineAreaScale(xfm) / glm::max(ld.rect.oneOverArea, 1e-8f);
     const float sides = float(ld.rect.side.front + ld.rect.side.back);
-    return detail::pickLuminance(ld.color) * ld.rect.intensity * area * kPi
-        * sides;
+    return detail::pickLuminance(
+               ld.color * (ld.rect.colorMap ? ld.rect.colorMapMean : vec3(1.f)))
+        * ld.rect.intensity * area * kPi * sides;
   }
   case LightType::SPOT: {
     // Point light restricted to a cone: flux ≈ intensity · solid angle.

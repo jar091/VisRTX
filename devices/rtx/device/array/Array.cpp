@@ -30,8 +30,10 @@
  */
 
 #include "Array.h"
+#include "optix_visrtx.h"
 // std
 #include <cstring>
+#include <utility>
 
 namespace visrtx {
 
@@ -145,8 +147,11 @@ void *Array::map()
     reportMessage(ANARI_SEVERITY_WARNING,
         "array mapped again without being previously unmapped");
   }
-  m_mapped = true;
-  return const_cast<void *>(data());
+  void *ptr = appFacingPtr();
+
+  if (ptr)
+    m_mapped = true;
+  return ptr;
 }
 
 void Array::unmap()
@@ -163,13 +168,34 @@ void Array::unmap()
 
 void Array::privatize()
 {
+  auto &state = *static_cast<DeviceGlobalState *>(deviceState());
+  // Cleanup can release more public references after the original failure.
+  // Do not retry copies from application memory that may already be freed.
+  if (state.arrayPrivatizationFailed)
+    return;
+  // Disables the device. Set before reporting: callbacks must not resume
+  // rendering or query bounds using cached aliases to the application-owned
+  // allocation.
+  auto fail = [&](cudaError_t error) {
+    state.arrayPrivatizationFailed = true;
+    reportMessage(ANARI_SEVERITY_FATAL_ERROR,
+        "array privatization failed; device disabled: %s",
+        cudaGetErrorString(error));
+  };
+  bool changed = false;
   if (m_data.shared.host.isValid() && !m_data.shared.host.isOwner()) {
+    // A batched H2D copy may still use the application-owned host pointer.
+    // Draining does not release the queue's retained array references.
+    const auto completion = state.preparation.waitForHostReaders();
+    if (completion != cudaSuccess)
+      return fail(completion);
     reportMessage(ANARI_SEVERITY_PERFORMANCE_WARNING,
         "making private copy of shared host array (type '%s') | refs: (%i:%i)",
         anari::toString(elementType()),
         this->useCount(helium::RefType::PUBLIC),
         this->useCount(helium::RefType::INTERNAL));
     m_data.shared.host.privatize();
+    changed = true;
   }
   if (m_data.shared.device.isValid() && !m_data.shared.device.isOwner()) {
     reportMessage(ANARI_SEVERITY_PERFORMANCE_WARNING,
@@ -177,8 +203,21 @@ void Array::privatize()
         anari::toString(elementType()),
         this->useCount(helium::RefType::PUBLIC),
         this->useCount(helium::RefType::INTERNAL));
-    m_data.shared.device.privatize();
+    // Existing frames may still read the shared pointer. The application may
+    // free it as soon as this last PUBLIC release returns.
+    // Deferred preprocessing can still read this external allocation even
+    // when no frame is in flight. Retain it through that stream's completion.
+    auto completion = state.preparation.waitForDeviceReaders();
+    if (completion == cudaSuccess)
+      completion = m_data.shared.device.privatize();
+    if (completion != cudaSuccess)
+      return fail(completion);
+    changed = true;
   }
+  // Geometry may alias authored arrays directly: a new backing allocation is
+  // an observable pointer change even though the array's values did not change.
+  if (changed)
+    notifyChangeObservers();
 }
 
 void Array::uploadArrayData() const
@@ -186,14 +225,59 @@ void Array::uploadArrayData() const
   if (!needToUploadData())
     return;
 
-  if (m_data.shared.host.isValid())
-    m_data.shared.device = m_data.shared.host;
-  else if (m_data.captured.host.isValid())
-    m_data.captured.device = m_data.captured.host;
-  else if (m_data.managed.host.isValid())
-    m_data.managed.device = m_data.managed.host;
+  if (const auto backing = hostBacking(); backing.host)
+    *backing.device = *backing.host;
 
   markDataUploaded();
+}
+
+Array::HostBacking Array::hostBacking() const
+{
+  if (m_data.shared.host.isValid())
+    return {&m_data.shared.host, &m_data.shared.device};
+  if (m_data.captured.host.isValid())
+    return {&m_data.captured.host, &m_data.captured.device};
+  if (m_data.managed.host.isValid())
+    return {&m_data.managed.host, &m_data.managed.device};
+  return {};
+}
+
+cudaError_t Array::enqueueUpload(cudaStream_t stream) const
+{
+  if (anari::isObject(elementType()))
+    return cudaErrorInvalidValue; // ObjectArray has its own handle translation.
+  if (!needToUploadData())
+    return cudaSuccess;
+
+  const auto [host, device] = hostBacking();
+  if (!host)
+    return cudaSuccess; // Application-owned device inputs are already resident.
+
+  if (!device->isValid()) {
+    auto cache = static_cast<DeviceGlobalState *>(deviceState())
+                     ->preparation.inputAllocations();
+    void *memory = nullptr;
+    const auto allocationError = cache->allocate(host->bytes(), &memory);
+    // Read on every path: this also clears the error a failed allocation left.
+    const auto lastError = cudaGetLastError();
+    if (allocationError != cudaSuccess)
+      return allocationError;
+    // From here the owner returns the block to the cache on any early return.
+    auto allocation = CudaMemoryAllocation::fromCache(
+        memory, host->bytes(), std::move(cache));
+    if (lastError != cudaSuccess)
+      return lastError;
+    if (!allocation)
+      return cudaErrorMemoryAllocation;
+    *device = std::move(allocation);
+  }
+  if (device->bytes() != host->bytes())
+    return cudaErrorInvalidValue;
+  return cudaMemcpyAsync(device->ptr(),
+      host->ptr(),
+      host->bytes(),
+      cudaMemcpyHostToDevice,
+      stream);
 }
 
 ANARIDataType Array::elementType() const
@@ -248,7 +332,11 @@ bool Array::isMapped() const
 const void *Array::dataGPU() const
 {
   uploadArrayData();
+  return deviceData();
+}
 
+const void *Array::deviceData() const
+{
   switch (ownership()) {
   case ArrayDataOwnership::SHARED:
     return m_data.shared.device.ptr();
@@ -264,6 +352,21 @@ const void *Array::dataGPU() const
       "VisRTX::Array unable to return GPU data() pointer");
 
   return nullptr;
+}
+
+const void *Array::stagedDataGPU(DeviceBuffer &staging) const
+{
+  const void *host = dataHost();
+  const void *device = deviceData();
+
+  if (device && (!host || !needToUploadData()))
+    return device;
+  if (!host)
+    return nullptr;
+
+  staging.upload(static_cast<const uint8_t *>(host),
+      totalCapacity() * anari::sizeOf(elementType()));
+  return staging.ptr();
 }
 
 const void *Array::dataHost() const
@@ -283,6 +386,16 @@ const void *Array::dataHost() const
       "VisRTX::Array unable to return host data() pointer");
 
   return nullptr;
+}
+
+void *Array::appFacingPtr() const
+{
+  // Host-backed arrays may also have an internal GPU copy. Map the
+  // application-facing allocation, not that copy, without triggering uploads.
+  const void *ptr = dataHost();
+  if (!ptr && ownership() != ArrayDataOwnership::MANAGED)
+    ptr = deviceData();
+  return const_cast<void *>(ptr);
 }
 
 void Array::evictGPU()

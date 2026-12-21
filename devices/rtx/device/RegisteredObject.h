@@ -46,7 +46,9 @@ struct RegisteredObject : public Object
   virtual ~RegisteredObject();
 
   void finalize() override;
-  void upload();
+  // Publishes gpuData() to the registry slot. Subtypes may override to defer
+  // publication until their data is ready; virtual so finalize() honors that.
+  virtual void upload();
 
   DeviceObjectIndex index() const;
 
@@ -86,9 +88,7 @@ inline void RegisteredObject<GPU_DATA_T>::finalize()
 template <typename GPU_DATA_T>
 inline void RegisteredObject<GPU_DATA_T>::upload()
 {
-  auto &data = m_registryArray->map(index());
-  data = gpuData();
-  m_registryArray->unmap(index());
+  m_registryArray->set(index(), gpuData());
 }
 
 template <typename GPU_DATA_T>

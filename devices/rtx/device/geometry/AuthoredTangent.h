@@ -29,60 +29,28 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "DeferredArrayUploadBuffer.h"
-#include "array/UploadableArray.h"
+#pragma once
+
+#include "array/Array1D.h"
+#include "geometry/Geometry.h"
+#include "utility/DeviceBuffer.h"
+// glm
+#include <glm/fwd.hpp>
 
 namespace visrtx {
 
-DeferredArrayUploadBuffer::DeferredArrayUploadBuffer()
-{
-  m_arraysToUpload.reserve(100);
-}
+// Stage an authored tangent array in the internal vec4(T, sign) layout the
+// shader reads. VEC4 is read zero-copy (leaves `converted` empty); the
+// spec-allowed VEC3 is padded into `converted` with a default +1 handedness.
+void prepareTangentArray(Geometry *geometry,
+    const helium::IntrusivePtr<Array1D> &tangents,
+    DeviceBuffer &converted,
+    const char *paramName);
 
-DeferredArrayUploadBuffer::~DeferredArrayUploadBuffer()
-{
-  clear();
-}
-
-void DeferredArrayUploadBuffer::addArray(UploadableArray *arr)
-{
-  arr->refInc(helium::RefType::INTERNAL);
-  m_arraysToUpload.push_back(arr);
-}
-
-void DeferredArrayUploadBuffer::flush()
-{
-  if (m_arraysToUpload.empty())
-    return;
-
-  bool didUpload = false;
-  for (auto arr : m_arraysToUpload) {
-    if (arr->useCount() > 1) {
-      didUpload = true;
-      arr->uploadArrayData();
-    }
-  }
-  if (didUpload)
-    m_lastUpload = helium::newTimeStamp();
-
-  clear();
-}
-
-helium::TimeStamp DeferredArrayUploadBuffer::lastUpload() const
-{
-  return m_lastUpload;
-}
-
-void DeferredArrayUploadBuffer::clear()
-{
-  for (auto &arr : m_arraysToUpload)
-    arr->refDec(helium::RefType::INTERNAL);
-  m_arraysToUpload.clear();
-}
-
-bool DeferredArrayUploadBuffer::empty() const
-{
-  return m_arraysToUpload.empty();
-}
+// The device pointer the GPU reads tangents from: `converted` if non-empty,
+// else a non-empty VEC4 `tangents` array, else null.
+const glm::vec4 *resolveTangentPtr(
+    const helium::IntrusivePtr<Array1D> &tangents,
+    const DeviceBuffer &converted);
 
 } // namespace visrtx

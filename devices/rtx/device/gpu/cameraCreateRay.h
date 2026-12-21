@@ -69,47 +69,61 @@ VISRTX_DEVICE Ray cameraCreateRay(const CameraGPUData &c, vec2 screen, vec2 r)
     break;
   }
 
+  // Bound the ray by the near/far clip planes. The ray's t.upper is then the
+  // pixel's Far Limit: the distance along this ray to the far plane.
+  const float cosTheta = dot(ray.dir, c.dir);
+  const float orgDepth = dot(ray.org - c.pos, c.dir);
+  if (c.nearPlane > 0.f)
+    ray.t.lower = fmaxf((c.nearPlane - orgDepth) / cosTheta, 0.f);
+  if (c.farPlane < std::numeric_limits<float>::max()) {
+    ray.t.upper = fminf(
+        (c.farPlane - orgDepth) / cosTheta, std::numeric_limits<float>::max());
+  }
+
   return ray;
 }
 
-// Clips a camera ray to the slab between the near and far clip planes of the
-// camera. The planes are perpendicular to the camera direction: their
-// distances are measured along that direction, not along the ray. They are
-// intersected in world space, so 'ray.org' can be any point of the camera ray
-// (lens sample, origin advanced by a cutting plane, continuation behind a
-// see-through surface). Only 'ray.t' changes: hit distances stay relative to
-// 'ray.org', and rays other than camera rays are never clipped.
-VISRTX_DEVICE void applyCameraClipPlanes(const CameraGPUData &c, Ray &ray)
+VISRTX_DEVICE Ray rayBufferCreateRay(const CameraGPUData &c, uvec2 pixel)
 {
-  const bool clipNear = c.clipNear > 0.f;
-  const bool clipFar = c.clipFar < std::numeric_limits<float>::max();
-  if (!clipNear && !clipFar)
-    return;
+  const auto &rb = c.rayBuffer;
+  Ray ray;
 
-  const float cosAxis = glm::dot(ray.dir, c.dir);
-  if (cosAxis > 1e-6f) {
-    const float axisDist = glm::dot(ray.org - c.pos, c.dir);
-    if (clipNear)
-      ray.t.lower = glm::max(ray.t.lower, (c.clipNear - axisDist) / cosAxis);
-    if (clipFar)
-      ray.t.upper = glm::min(ray.t.upper, (c.clipFar - axisDist) / cosAxis);
-  } else {
-    ray.t.upper = 0.f; // ray never enters the slab
+  if (!rb.valid) {
+    ray.org = c.pos;
+    ray.dir = c.dir;
+    // Empty interval at the default Far Limit: every ray misses, and a Miss
+    // reports FLT_MAX as its depth.
+    ray.t = {
+        std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+    return ray;
   }
 
-  if (!(ray.t.lower <= ray.t.upper))
-    ray.t = box1(0.f, 0.f); // nothing of the ray is left
+  const size_t i = size_t(pixel.y) * rb.size.x + pixel.x;
+  ray.org = rb.org ? rb.org[i] : c.pos;
+  // Select values, not an address shared by global ray data and constant
+  // camera data, before passing the direction to normalize by reference.
+  ray.dir = normalize(rb.dir ? vec3(rb.dir[i]) : vec3(c.dir));
+  if (rb.tmin)
+    ray.t.lower = rb.tmin[i];
+  if (rb.tmax)
+    ray.t.upper = rb.tmax[i];
+  ray.t.upper = fmaxf(ray.t.upper, ray.t.lower); // OptiX requires tmin <= tmax
+  return ray;
 }
 
-// sampleIdx is a (frame-counter × spp_loop) ordinal advancing once per
-// camera sample within the frame's accumulation; combined with a
-// per-pixel hash offset it indexes a Halton 4D point used for
-// sub-pixel jitter (dims 0/1) + lens aperture (dims 2/3). Halton at
-// the camera level converges the AA / DoF integrals strictly faster
-// than uniform random — see gpu/halton.h.
+// sampleIdx is completedSamples + within-batch iteration (sampleOrdinal),
+// advancing once per camera sample, not frame-counter times spp.
+// Halton bases 2/3 = pixel jitter, 5/7 = aperture. The first sample overrides
+// pixel jitter with the center, but still samples the aperture at ordinal zero.
+// Ray-buffer cameras bypass both. Pixel seeds are independent of batching.
 VISRTX_DEVICE Ray makePrimaryRay(
     ScreenSample &ss, uint32_t sampleIdx, bool centerPixel = false)
 {
+  if (ss.frameData->camera.type == CameraType::RAY_BUFFER) {
+    ss.screen = (vec2(ss.pixel) + 0.5f) * ss.frameData->fb.invSize;
+    return rayBufferCreateRay(ss.frameData->camera, ss.pixel);
+  }
+
   const uint32_t haltonIdx =
       sampleIdx + haltonPixelHash(ss.pixel.x, ss.pixel.y);
   const ::float4 r = halton4D(haltonIdx);

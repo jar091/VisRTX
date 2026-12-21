@@ -31,8 +31,12 @@
 
 #include "Volume.h"
 // specific types
+#include "Principled.h"
 #include "TransferFunction1D.h"
 #include "UnknownVolume.h"
+#ifdef USE_MDL
+#include "MDLVolume.h"
+#endif
 
 namespace visrtx {
 
@@ -59,6 +63,16 @@ void Volume::markFinalized()
   // No BLAS bump — most volume finalizations are TF tweaks; AABB stays put.
 }
 
+box3 Volume::bounds() const
+{
+  return gpuData().bounds;
+}
+
+bool Volume::isVolumeEmitter() const
+{
+  return false;
+}
+
 bool Volume::isVisible() const
 {
   return m_visible;
@@ -68,8 +82,8 @@ OptixBuildInput Volume::buildInput() const
 {
   OptixBuildInput buildInput{};
 
-  auto gd = gpuData();
-  m_aabbsBuffer.upload(&gd.bounds);
+  const auto box = bounds();
+  m_aabbsBuffer.upload(&box);
   m_aabbsBufferPtr = (CUdeviceptr)m_aabbsBuffer.ptr();
 
   buildInput.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
@@ -89,6 +103,12 @@ Volume *Volume::createInstance(std::string_view subtype, DeviceGlobalState *d)
 {
   if (subtype == "transferFunction1D" || subtype == "scivis")
     return new TransferFunction1D(d);
+  else if (subtype == "principled")
+    return new Principled(d);
+#ifdef USE_MDL
+  else if (subtype == "mdl")
+    return new MDLVolume(d);
+#endif
   else
     return new UnknownVolume(subtype, d);
 }

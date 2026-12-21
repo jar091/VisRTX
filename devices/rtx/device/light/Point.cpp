@@ -46,7 +46,11 @@ void Point::commitParameters()
       : getParam<float>("power", 1.f) / (4.f * float(M_PI));
   m_intensity =
       std::clamp(m_intensity, 0.f, std::numeric_limits<float>::max());
-  m_radius = std::max(getParam<float>("radius", 1.f), 0.f);
+  // KHR_LIGHT_POINT defines radius with default 0, i.e. a true delta light
+  // unless the application asks for an extended one. Defaulting to 1 made every
+  // point light a sphere AREA light, changing shadows (soft instead of hard)
+  // and falloff for applications that never opted in.
+  m_radius = std::max(getParam<float>("radius", 0.f), 0.f);
 }
 
 LightGPUData Point::gpuData() const
@@ -64,9 +68,19 @@ LightGPUData Point::gpuData() const
     retval.sphere.intensity =
         m_intensity / (float(M_PI) * m_radius * m_radius);
     retval.sphere.radius = m_radius;
-    retval.sphere.oneOverArea = 1.0f / (4.0f * float(M_PI) * m_radius * m_radius);
   }
   return retval;
+}
+
+bool Point::hasAreaProxy() const
+{
+  // radius == 0 is a true delta light: no extent, nothing to intersect.
+  return m_radius > 0.f;
+}
+
+box3 Point::areaProxyBounds(const mat4 &xfm) const
+{
+  return transformedBoxBounds(xfm, m_position, vec3(m_radius));
 }
 
 } // namespace visrtx

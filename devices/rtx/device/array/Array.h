@@ -82,6 +82,11 @@ struct Array : public UploadableArray
 
   void uploadArrayData() const override;
 
+  // Queue a pending host upload without marking it complete. Caller retains
+  // the array and orders prior GPU readers before this stream, then waits for
+  // completion before markDataUploaded() or exposing the pointer to consumers.
+  cudaError_t enqueueUpload(cudaStream_t stream) const;
+
   // VisRTX interface //
 
   ANARIDataType elementType() const;
@@ -98,16 +103,39 @@ struct Array : public UploadableArray
   virtual const void *dataGPU() const;
   virtual const void *dataHost() const;
 
-  void evictGPU();
+  // GPU view of the elements that never creates this array's persistent
+  // linear device copy. Returns app-provided or already up-to-date device
+  // memory as is; otherwise copies the host data into the caller-owned
+  // 'staging' buffer, which frees it. Valid until 'staging' is destroyed or
+  // reused, and until this array's data changes or its linear copy is
+  // evicted.
+  const void *stagedDataGPU(DeviceBuffer &staging) const;
 
  protected:
   template <typename T>
   void throwIfDifferentElementType() const;
 
-  mutable cudaArray_t m_cuArray{};
-  size_t m_arrayRefCount{0};
+  // Free the linear device copy; host data is kept for later re-upload.
+  void evictGPU();
 
  private:
+  // Current device allocation, without uploading potentially modified host
+  // data.
+  const void *deviceData() const;
+
+  // Map the application-facing allocation: host storage when present, otherwise
+  // the supplied CUDA pointer. Never upload or expose an internal GPU copy.
+  void *appFacingPtr() const;
+
+  // The active host allocation and the device copy uploads fill; both null
+  // when the array has no host storage (application-owned device memory).
+  struct HostBacking
+  {
+    const HostMemoryAllocation *host{nullptr};
+    CudaMemoryAllocation *device{nullptr};
+  };
+  HostBacking hostBacking() const;
+
   void on_NoInternalReferences() override;
   void on_NoPublicReferences() override;
 

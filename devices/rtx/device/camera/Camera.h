@@ -52,6 +52,9 @@ struct Camera : public Object
  protected:
   void populateBaseFrameData(CameraGPUData &fd) const;
   float effectiveAspect(uvec2 frameSize) const;
+  // Reads 'near'/'far'; an invalid pair is ignored with a warning, leaving no
+  // clipping. Orthographic cameras allow near == 0, perspective ones do not.
+  void commitClipPlanes(bool allowZeroNear);
 
   vec4 m_region{0.f, 0.f, 1.f, 1.f};
   vec3 m_pos{0.f};

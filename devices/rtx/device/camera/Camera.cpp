@@ -33,6 +33,7 @@
 // specific types
 #include "Orthographic.h"
 #include "Perspective.h"
+#include "RayBuffer.h"
 #include "UnknownCamera.h"
 // std
 #include <atomic>
@@ -57,10 +58,6 @@ void Camera::commitParameters()
   float aspect = 1.f;
   if (getParam("aspect", ANARI_FLOAT32, &aspect))
     m_aspect = aspect;
-
-  // Clip planes of camera rays; unset means no clipping
-  m_near = getParam<float>("near", 0.f);
-  m_far = getParam<float>("far", std::numeric_limits<float>::max());
 }
 
 void Camera::populateFrameData(CameraGPUData &fd, uvec2 /*frameSize*/) const
@@ -75,6 +72,8 @@ Camera *Camera::createInstance(std::string_view subtype, DeviceGlobalState *d)
     return new Perspective(d);
   else if (subtype == "orthographic")
     return new Orthographic(d);
+  else if (subtype == "rayBuffer")
+    return new RayBuffer(d);
   else
     return new UnknownCamera(subtype, d);
 }
@@ -85,8 +84,36 @@ void Camera::populateBaseFrameData(CameraGPUData &fd) const
   fd.pos = m_pos;
   fd.dir = m_dir;
   fd.up = m_up;
-  fd.clipNear = m_near;
-  fd.clipFar = m_far;
+  fd.nearPlane = m_near;
+  fd.farPlane = m_far;
+}
+
+void Camera::commitClipPlanes(bool allowZeroNear)
+{
+  m_near = 0.f;
+  m_far = std::numeric_limits<float>::max();
+
+  float nearPlane = m_near;
+  float farPlane = m_far;
+  const bool hasNear = getParam("near", ANARI_FLOAT32, &nearPlane);
+  const bool hasFar = getParam("far", ANARI_FLOAT32, &farPlane);
+  if (!hasNear && !hasFar)
+    return;
+
+  // An unset 'near' means no near clipping, which is valid for any camera.
+  const bool validNear =
+      !hasNear || (allowZeroNear ? nearPlane >= 0.f : nearPlane > 0.f);
+  if (!validNear || !(nearPlane < farPlane)) {
+    reportMessage(ANARI_SEVERITY_WARNING,
+        "camera 'near' (%f) and 'far' (%f) must satisfy %s; ignoring both",
+        nearPlane,
+        farPlane,
+        allowZeroNear ? "0 <= near < far" : "0 < near < far");
+    return;
+  }
+
+  m_near = nearPlane;
+  m_far = farPlane;
 }
 
 float Camera::effectiveAspect(uvec2 frameSize) const

@@ -62,7 +62,8 @@ change.
 
 This extension indicates that applications can use pointers to CUDA device
 memory when created shared and captured arrays when using VisRTX. All the normal
-rules for shared and captured array data still apply.
+rules for shared and captured array data still apply. Mapping a CUDA-backed
+shared or captured array returns the supplied CUDA pointer, not a host mapping.
 
 #### "ANARI_NV_FRAME_BUFFERS_CUDA"
 
@@ -82,6 +83,51 @@ GPU pointers returned by `anariMapFrame()` are device pointers intended to be
 kept on the device. Applications which desire to copy data from the device back
 to the host should instead map the ordinary (non-`CUDA`) channels.
 
+#### ANARI_VISRTX_RENDERER_FOG
+
+Renderer-level camera-surface depth cueing on `fast`, `interactive`/`default`,
+and `quality`, disabled by default. Supports linear, exponential, and
+exponential-squared curves in world units, view-depth or camera-ray distance,
+and constant linear RGB or the visible backdrop as the fog color. Coverage
+alpha, misses, lighting transport, and geometric channels keep their existing
+semantics. Debug/test Renderers and VisGL are outside this vendor extension.
+
+See the [fog contract and examples](docs/renderer-fog.md) for discovery,
+parameters, validation, Commit behavior, and compatibility limits, and the
+[conformance matrix](docs/renderer-fog-conformance.md) for executable coverage.
+
+#### VISRTX_CAMERA_RAY_BUFFER
+
+Adds a `rayBuffer` camera whose primary rays are supplied per pixel by the
+application. Each component is an optional `ANARI_ARRAY2D` whose dimensions
+must match the frame `size`, indexed like the frame channels:
+
+**Parameters:**
+- `ray.org` (`FLOAT32_VEC3`): ray origins (default: camera `position`).
+- `ray.dir` (`FLOAT32_VEC3`): ray directions, normalized by the device
+  (default: camera `direction`).
+- `ray.tmin` (`FLOAT32`): start of the ray interval (default: `0`).
+- `ray.tmax` (`FLOAT32`): end of the ray interval (default: `FLT_MAX`).
+
+Rays are not jittered and depth of field does not apply; `imageRegion`,
+`aspect`, and `up` are ignored. If the buffer dimensions do not match the
+frame size, a warning is issued and every ray misses.
+
+#### VISRTX_SAMPLER_SPATIAL_FIELD
+
+The `spatialField` sampler samples an existing spatial field, bound through
+`field` (`ANARI_SPATIAL_FIELD`). It uses the field's filtering and region of
+interest (ROI).
+
+The sampler can be used with material inputs that accept `ANARI_SAMPLER`.
+`inAttribute` (default `attribute0`), `inTransform`, and `inOffset` determine
+the sample position in the field's object-space units. The sampler does not
+apply another object's instance transform.
+
+A scalar sample `s` is returned as `(s, 0, 0, 1)` before `outTransform` and
+`outOffset` are applied. A missing field, a nonfinite position or sample, or a
+position outside the field bounds or ROI uses `s = 0`.
+
 #### VISRTX_SPATIAL_FIELD_DATA_CENTERING
 
 The `dataCentering` parameter controls how spatial field data is interpreted
@@ -98,6 +144,12 @@ or at the center of grid cells (cell-centered).
 > When set to `"node"`, the extent is `[origin, origin + (data.size - 1) × spacing]`.
 > When set to `"cell"`, the extent is `[origin, origin + data.size × spacing]`.
 
+The equivalent standardized boolean spelling `cellCentered` from
+`KHR_SPATIAL_FIELD_STRUCTURED_REGULAR_CELL_CENTERED` is also supported on
+`structuredRegular` fields (`cellCentered=true` is equivalent to
+`dataCentering="cell"`). When both parameters are set, `cellCentered` takes
+precedence and a status message is emitted if they disagree.
+
 #### VISRTX_SPATIAL_FIELD_REGION_OF_INTEREST
 
 Allows clipping a spatial field to an application-defined box in object space.
@@ -107,6 +159,17 @@ box; omitting either leaves the bound open.
 **Parameters:**
 - `roi` (`FLOAT32_BOX3`): the restriction box to apply (default: unbounded).
 
+
+#### VISRTX_LIGHT_QUAD_SHAPING
+
+Adds `coneAngle` (float half-angle in radians, default pi/2, range [0,pi])
+and `coneSoftness` (float fraction, default 0, range [0,1]) to `quad` lights.
+Each enabled side emits about its own normal. Softness defines an inner angle
+`coneAngle*(1-coneSoftness)` with smoothstep attenuation in angular space up to
+the outer cutoff. Zero softness is a hard cutoff. Shaping multiplies radiance
+without renormalizing power; the same restriction applies to illumination and
+visible/reflected area-light proxies. The uniform area-sampling density is
+unchanged. Unset parameters retain existing unshaped behavior.
 
 #### VISRTX_SPATIAL_FIELD_STRUCTURED_RECTILINEAR
 
@@ -185,6 +248,46 @@ MDL texture inputs accept two forms:
 - `ANARI_SAMPLER`: an existing ANARI sampler object, bound directly to the MDL
   texture input.
 
+#### VISRTX_MDL_SCENE_DATA
+
+With native MDL enabled, `mdl` materials accept dynamic metadata parameters:
+
+- `sceneData.<name>` (`ANARI_STRING`): bind an MDL `scene::data_lookup_*`
+  name to `attribute0`, `attribute1`, `attribute2`, `attribute3`, or `color`.
+
+Uniform eligibility is inferred from the effective attribute source. Geometry
+and instance constants, including the element selected from an instance array,
+are uniform within the rendered instance. Overriding vertex, face-varying or
+primitive data makes a uniform lookup invalid. Array contents are not scanned
+to infer constancy. No additional uniform metadata parameter is required.
+
+Float, float2/3/4 and color lookups use the existing ANARI attribute interpolation
+and padding rules. Values are prepared once per shading hit and shared with MDL
+texture coordinates; scene-data lookups retain all four components and `color`.
+Geometry constants use `ANARI_FLOAT32_VEC4`; arrays can use supported
+scalar/vector attribute types. No geometry array is copied for these
+bindings. Names are case-sensitive, material-local and may be chosen by the MDL
+author. For example, `sceneData.temperature = "attribute1"` supplies
+`scene::data_lookup_float("temperature", default_value)`.
+
+Missing names, absent attributes, invalid slots and nonfinite values return the
+shader's default. `scene::data_isvalid` tests only binding and cached attribute
+presence; it does not read cached values and ignores their numeric validity.
+Integer and matrix lookups continue to return their defaults.
+These dynamic metadata names are reserved and are not matched to shader inputs;
+they are not enumerated as literal parameter names by the query API. Binding and
+argument edits retain the material and compiled code; changing the source builds
+a table for that source's string IDs.
+
+#### VISRTX_MDL_ANIMATION_TIME
+
+With native MDL enabled, frame `mdl.animationTime` (`ANARI_FLOAT32`, default
+`0`) supplies seconds to `state::animation_time()`. Time is local to each frame.
+Changing it resets that frame's accumulation, including when the application uses
+manual `accumulationVersion`; no material recompilation or geometry upload is
+needed. Nonfinite times produce a warning and use zero. Negative finite times
+are allowed for callers that need a signed timeline.
+
 ## Additional ANARI Parameter and Property Extensions
 
 The following section describes what additional parameters and properties can be
@@ -262,6 +365,7 @@ The following extensions are either partially or fully implemented by VisRTX:
 - `KHR_SAMPLER_TRANSFORM`
 - `KHR_SPATIAL_FIELD_NANOVDB`
 - `KHR_SPATIAL_FIELD_STRUCTURED_REGULAR`
+- `KHR_SPATIAL_FIELD_STRUCTURED_REGULAR_CELL_CENTERED`
 - `KHR_VOLUME_TRANSFER_FUNCTION1D`
 - `EXT_SAMPLER_COMPRESSED_IMAGE2D`
 - `EXT_SAMPLER_COMPRESSED_FORMAT_BC123`
@@ -269,15 +373,19 @@ The following extensions are either partially or fully implemented by VisRTX:
 - `EXT_SAMPLER_COMPRESSED_FORMAT_BC67`
 - `NV_ARRAY_CUDA`
 - `NV_FRAME_BUFFERS_CUDA`
+- `VISRTX_CAMERA_RAY_BUFFER`
 - `VISRTX_GEOMETRY_NEURAL` (requires `VISRTX_ENABLE_NEURAL`)
 - `VISRTX_GEOMETRY_SDF`
 - `VISRTX_MATERIAL_MATERIALX` (requires `VISRTX_ENABLE_MATERIALX_SUPPORT`)
 - `VISRTX_MATERIAL_MDL` (requires `VISRTX_ENABLE_MDL_SUPPORT`)
+- `VISRTX_MDL_SCENE_DATA` (requires `VISRTX_ENABLE_MDL_SUPPORT`)
+- `VISRTX_MDL_ANIMATION_TIME` (requires `VISRTX_ENABLE_MDL_SUPPORT`)
 - `VISRTX_RENDERER_DEBUG`
 - `VISRTX_RENDERER_DEFAULT`
 - `VISRTX_RENDERER_FAST`
 - `VISRTX_RENDERER_INTERACTIVE`
 - `VISRTX_RENDERER_QUALITY`
+- `VISRTX_SAMPLER_SPATIAL_FIELD`
 - `VISRTX_SPATIAL_FIELD_DATA_CENTERING`
 - `VISRTX_SPATIAL_FIELD_NANOVDB_RECTILINEAR`
 - `VISRTX_SPATIAL_FIELD_REGION_OF_INTEREST`
@@ -286,3 +394,19 @@ The following extensions are either partially or fully implemented by VisRTX:
 
 For any found bugs in extensions that are implemented, please [open an
 issue](https://github.com/NVIDIA/VisRTX/issues/new)!
+
+The `ANARI_VISRTX_LIGHT_QUAD_FOCUS` extension adds quad `focus` (nonnegative exponent, default 0) and `focusTint` (linear RGB, default black). Radiance is multiplied by `mix(focusTint, white, abs(axis dot emissionDirection)^focus)` and the cone cutoff/softness. White tint disables focus. Sampling density stays unchanged, with shared NEE/proxy radiance; no emission power renormalization is applied. `TestQuadLightFocus` covers retained edits, tint/default restoration, illumination and visible proxies in interactive and quality modes.
+
+### Textured quad emission
+
+`ANARI_VISRTX_LIGHT_QUAD_TEXTURE` adds an optional `colorMap` ARRAY2D of
+FLOAT32_VEC3 to quad lights. Finite nonnegative linear RGB values multiply
+`color * intensity`; their average is not normalized. Array dimensions map
+along `edge1` and `edge2` in [0,1]. Bilinear filtering clamps at edges.
+Unsetting the map restores untextured emission. Direct and visible/reflected
+emission use the same map, retaining sidedness and primary visibility.
+When cone/focus extensions are available, their modulation is retained.
+Uniform area sampling is retained; small bright features may need more samples.
+Image edits refresh resident texels and power-based light selection. Invalid
+formats or values warn and use untextured emission. This spatial image is
+distinct from angular photometric intensity distributions.

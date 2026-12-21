@@ -10,6 +10,7 @@
 #include <mi/base/enums.h>
 #include <mi/base/handle.h>
 #include <mi/base/ilogger.h>
+#include <mi/base/interface_implement.h>
 #include <mi/base/types.h>
 #include <mi/neuraylib/factory.h>
 #include <mi/neuraylib/iarray.h>
@@ -64,12 +65,316 @@ static_assert(sizeof(HMODULE) <= sizeof(void *));
 
 #include <nonstd/scope.hpp>
 
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <set>
 #include <stdexcept>
+#include <vector>
 
 using namespace std::string_literals;
 using mi::base::make_handle;
 
 namespace visrtx::libmdl {
+
+namespace detail {
+
+struct SharedNeuray;
+
+std::mutex g_sharedNeurayMutex;
+std::weak_ptr<SharedNeuray> g_sharedNeuray;
+// An instance is "occupied" from the moment it is published until its image is
+// unloaded. A replacement that reloaded the image while the old one was still
+// unloading would overlap loadLibrary/freeLibrary and can make mi_factory
+// refuse for the rest of the process.
+//
+// The weak_ptr alone cannot express this: it expires at the last strong
+// decrement, which is strictly before the destructor runs. A flag set inside
+// the destructor therefore leaves a window in which a concurrent acquire sees
+// an expired weak_ptr and no announced teardown, and proceeds. The flag is
+// instead claimed by the shared_ptr's deleter, which runs under this mutex
+// before the object is destroyed, so expiry and occupancy change together as
+// far as any lock holder can observe.
+bool g_sharedNeurayTearingDown = false;
+std::condition_variable g_sharedNeurayIdle;
+
+// Owns the MDL SDK library image and the single INeuray instance
+// `mi_factory` is willing to hand out while one is alive. Held through a
+// shared_ptr by every self-owned Core; the SDK is shut down and the library
+// unloaded when the last one goes away.
+struct SharedNeuray
+{
+  void *dllHandle{};
+  mi::base::Handle<mi::neuraylib::INeuray> neuray;
+  // The logger the SDK reports its own diagnostics through. The first Core to
+  // create the instance installs the one it was given, if any; everyone else
+  // reads whatever is installed. See "Logging" in
+  // docs/mdl-instance-sharing.md.
+  mi::base::Handle<mi::base::ILogger> logger;
+  // Set once this object is reachable through g_sharedNeuray, so its teardown
+  // has to be serialized against a replacement.
+  bool published{};
+
+  ~SharedNeuray()
+  {
+    if (neuray.is_valid_interface())
+      neuray->shutdown();
+    neuray = {};
+    logger = {};
+    if (dllHandle)
+      freeLibrary(dllHandle);
+  }
+};
+
+// Runs when the last shared_ptr goes, which is also when the weak_ptr expires.
+// Claiming the teardown flag here -- under the mutex, before `delete` -- means
+// no lock holder can ever see an expired weak_ptr without also seeing the
+// instance announced as occupied.
+struct SharedNeurayDeleter
+{
+  void operator()(SharedNeuray *instance) const
+  {
+    const bool announce = instance->published;
+    if (announce) {
+      std::lock_guard<std::mutex> guard(g_sharedNeurayMutex);
+      g_sharedNeurayTearingDown = true;
+    }
+    delete instance;
+    if (announce) {
+      {
+        std::lock_guard<std::mutex> guard(g_sharedNeurayMutex);
+        g_sharedNeurayTearingDown = false;
+      }
+      g_sharedNeurayIdle.notify_all();
+    }
+  }
+};
+
+namespace {
+
+// The shared instance if this process already created one, else null. Unlike
+// acquireSharedNeuray() this never creates one.
+std::shared_ptr<SharedNeuray> peekSharedNeuray()
+{
+  std::lock_guard<std::mutex> guard(g_sharedNeurayMutex);
+  return g_sharedNeuray.lock();
+}
+
+// One-time setup for a freshly created instance. Must run before
+// INeuray::start(): load_plugin_library fails on a running instance (measured
+// -1 on MDL SDK 2026.0.2), so deferring any of this until after startup would
+// silently leave the instance without its image plugins.
+void configureInstance(SharedNeuray &shared, mi::neuraylib::INeuray *neuray)
+{
+  auto mdlConfiguration = make_handle(
+      neuray->get_api_component<mi::neuraylib::IMdl_configuration>());
+  mdlConfiguration->add_mdl_system_paths();
+  mdlConfiguration->add_mdl_user_paths();
+
+  auto loggingConfig = make_handle(
+      neuray->get_api_component<mi::neuraylib::ILogging_configuration>());
+  // The instance gets one receiving logger, and every Core sharing it reports
+  // through that. Install the creator's sink if it supplied one; otherwise
+  // adopt whatever the SDK already has.
+  if (shared.logger.is_valid_interface())
+    loggingConfig->set_receiving_logger(shared.logger.get());
+  else
+    shared.logger = make_handle(loggingConfig->get_receiving_logger());
+
+  auto pluginConf = make_handle(
+      neuray->get_api_component<mi::neuraylib::IPlugin_configuration>());
+  if (mi::Sint32 res = pluginConf->load_plugin_library(
+          "nv_openimageio" MI_BASE_DLL_FILE_EXT);
+      res != 0) {
+    shared.logger->message(mi::base::MESSAGE_SEVERITY_WARNING,
+        "MDL",
+        "Failed to load the nv_openimageio plugin");
+  }
+  if (mi::Sint32 res =
+          pluginConf->load_plugin_library("dds" MI_BASE_DLL_FILE_EXT);
+      res != 0) {
+    shared.logger->message(mi::base::MESSAGE_SEVERITY_WARNING,
+        "MDL",
+        "Failed to load the dds plugin");
+  }
+}
+
+// `preferredLogger`, when set and when this call is the one that creates the
+// instance, becomes the instance's receiving logger.
+std::shared_ptr<SharedNeuray> acquireSharedNeuray(
+    mi::base::ILogger *preferredLogger)
+{
+  static constexpr const auto filename = "libmdl_sdk" MI_BASE_DLL_FILE_EXT;
+
+  std::unique_lock<std::mutex> guard(g_sharedNeurayMutex);
+
+  // An instance whose last reference has gone may still be shutting down and
+  // unloading its image. Wait for it to finish before considering a
+  // replacement; the deleter announces this before the weak_ptr can be
+  // observed as expired, so there is no window between the two.
+  g_sharedNeurayIdle.wait(guard, [] { return !g_sharedNeurayTearingDown; });
+
+  if (auto existing = g_sharedNeuray.lock())
+    return existing;
+
+  // Never std::make_shared: the deleter is what closes the teardown window.
+  std::shared_ptr<SharedNeuray> shared(new SharedNeuray, SharedNeurayDeleter{});
+  if (preferredLogger)
+    shared->logger = mi::base::make_handle_dup(preferredLogger);
+
+  shared->dllHandle = loadLibrary(filename);
+  if (shared->dllHandle == nullptr)
+    throw std::runtime_error("Failed to load MDL SDK library "s + filename);
+
+  void *symbol = getProcAddress(shared->dllHandle, "mi_factory");
+  if (symbol == nullptr)
+    throw std::runtime_error("Failed to find MDL SDK mi_factory symbol");
+
+  shared->neuray = mi::neuraylib::mi_factory<mi::neuraylib::INeuray>(symbol);
+  if (!shared->neuray.is_valid_interface()) {
+    // Check if we have a valid neuray instance, otherwise check why.
+    auto version =
+        make_handle(mi::neuraylib::mi_factory<mi::neuraylib::IVersion>(symbol));
+    if (!version) {
+      throw std::runtime_error("Cannot get MDL SDK library version");
+    } else {
+      throw std::runtime_error(
+          "Cannot get INeuray interface from mi_factory, either there is a version mismatch or the interface has already been acquired: "s
+          "Expected version is " MI_NEURAYLIB_PRODUCT_VERSION_STRING
+          ", library version is "
+          + version->get_product_version());
+    }
+  }
+
+  configureInstance(*shared, shared->neuray.get());
+  // A failed startup must not be published: every later Core would adopt a
+  // non-started instance and fail far from the cause.
+  if (const mi::Sint32 result = shared->neuray->start(); result != 0) {
+    throw std::runtime_error(
+        "Failed to start the MDL SDK, INeuray::start() returned "s
+        + std::to_string(result));
+  }
+
+  shared->published = true;
+  g_sharedNeuray = shared;
+  return shared;
+}
+
+} // namespace
+
+// MDL search paths are a property of the INeuray instance, and every Core
+// sharing that instance sets them independently -- including Cores that merely
+// adopted an application-supplied instance. The SDK offers no way to add a
+// path on behalf of one owner, only clear-and-rebuild, so the latest caller
+// would silently drop every other Core's roots. Keep each Core's contribution
+// and re-apply their union on every change.
+//
+// Keyed on the instance rather than on a SharedNeuray, so an externally
+// supplied INeuray shared by several Cores is handled the same way.
+class SearchPathRegistry
+{
+ public:
+  using Paths = std::vector<std::filesystem::path>;
+
+  static SearchPathRegistry &instance()
+  {
+    static SearchPathRegistry registry;
+    return registry;
+  }
+
+  void setMdlPaths(
+      mi::neuraylib::INeuray *neuray, const void *owner, Paths paths)
+  {
+    std::lock_guard<std::mutex> guard(m_mutex);
+    auto &entry = m_entries[neuray];
+    entry.mdl[owner] = std::move(paths);
+    applyMdl(neuray, entry);
+  }
+
+  void setResourcePaths(
+      mi::neuraylib::INeuray *neuray, const void *owner, Paths paths)
+  {
+    std::lock_guard<std::mutex> guard(m_mutex);
+    auto &entry = m_entries[neuray];
+    entry.resource[owner] = std::move(paths);
+    applyResource(neuray, entry);
+  }
+
+  // Drop an owner's contribution and re-apply what is left. The instance is
+  // passed in because a Core is forgotten while its handle is still valid.
+  void forget(mi::neuraylib::INeuray *neuray, const void *owner)
+  {
+    std::lock_guard<std::mutex> guard(m_mutex);
+    const auto it = m_entries.find(neuray);
+    if (it == m_entries.end())
+      return;
+    auto &entry = it->second;
+    const bool hadMdl = entry.mdl.erase(owner) != 0;
+    const bool hadResource = entry.resource.erase(owner) != 0;
+    // Rebuild before forgetting the instance, or the departed owner's roots
+    // stay installed on an INeuray that outlives us -- an application-supplied
+    // instance, typically.
+    if (hadMdl)
+      applyMdl(neuray, entry);
+    if (hadResource)
+      applyResource(neuray, entry);
+    if (entry.mdl.empty() && entry.resource.empty()) {
+      // Last owner gone: forget the instance too, so a later instance that
+      // reuses the address does not inherit stale contributions.
+      m_entries.erase(it);
+    }
+  }
+
+ private:
+  // Keyed by owner address, so the order in which contributions are applied
+  // is unspecified. Where two devices supply roots containing a module of the
+  // same name, which one wins is therefore unspecified too -- documented in
+  // docs/mdl-search-paths.md rather than papered over with an arbitrary rule.
+  struct Entry
+  {
+    std::map<const void *, Paths> mdl;
+    std::map<const void *, Paths> resource;
+  };
+
+  static void applyMdl(mi::neuraylib::INeuray *neuray, const Entry &entry)
+  {
+    auto mdlConfiguration = make_handle(
+        neuray->get_api_component<mi::neuraylib::IMdl_configuration>());
+    mdlConfiguration->clear_mdl_paths();
+    std::set<std::string> seen;
+    for (const auto &[owner, paths] : entry.mdl) {
+      for (const auto &path : paths) {
+        auto asString = path.generic_string();
+        if (seen.insert(asString).second)
+          mdlConfiguration->add_mdl_path(asString.c_str());
+      }
+    }
+    mdlConfiguration->add_mdl_system_paths();
+    mdlConfiguration->add_mdl_user_paths();
+  }
+
+  static void applyResource(mi::neuraylib::INeuray *neuray, const Entry &entry)
+  {
+    auto mdlConfiguration = make_handle(
+        neuray->get_api_component<mi::neuraylib::IMdl_configuration>());
+    mdlConfiguration->clear_resource_paths();
+    std::set<std::string> seen;
+    for (const auto &[owner, paths] : entry.resource) {
+      for (const auto &path : paths) {
+        // generic_string() throughout, so the same root spelled two ways
+        // de-duplicates on Windows as well as POSIX.
+        auto asString = path.generic_string();
+        if (seen.insert(asString).second)
+          mdlConfiguration->add_resource_path(asString.c_str());
+      }
+    }
+  }
+
+  std::mutex m_mutex;
+  std::map<mi::neuraylib::INeuray *, Entry> m_entries;
+};
+
+} // namespace detail
 
 Core::Core() : Core({}, {}) {}
 
@@ -84,81 +389,43 @@ Core::Core(mi::neuraylib::INeuray *neuray, mi::base::ILogger *logger)
         "Only one of neuray or logger can be provided to libmdl::Core");
   }
 
-  static constexpr const auto filename = "libmdl_sdk" MI_BASE_DLL_FILE_EXT;
-
   nonstd::scope_fail handleCleanup([this]() {
     m_executionContext = {};
+    m_mdlFactory = {};
     m_globalScope = {};
     m_neuray = {};
-
-    if (m_dllHandle)
-      freeLibrary(m_dllHandle);
-    m_dllHandle = {};
+    m_logger = {};
+    m_shared = {};
   });
 
   if (neuray) {
+    // Externally owned instance: whoever owns it configures and shuts it down,
+    // including its logger. Note this Core takes no lease on the started SDK
+    // or its loaded image -- holding an INeuray reference is not that -- so
+    // the owner must outlive it (docs/mdl-instance-sharing.md).
     m_neuray = mi::base::make_handle_dup(neuray);
-    m_dllHandle = {};
-  } else {
-    // Load library
-    m_dllHandle = loadLibrary(filename);
 
-    if (m_dllHandle == nullptr)
-      throw std::runtime_error("Failed to load MDL SDK library "s + filename);
-
-    // Get neuray main entry point
-    void *symbol = getProcAddress(m_dllHandle, "mi_factory");
-    if (symbol == nullptr)
-      throw std::runtime_error("Failed to find MDL SDK mi_factory symbol");
-
-    m_neuray = mi::neuraylib::mi_factory<mi::neuraylib::INeuray>(symbol);
-    if (m_neuray == nullptr) {
-      // Check if we have a valid neuray instance, otherwise check why.
-      auto version = make_handle(
-          mi::neuraylib::mi_factory<mi::neuraylib::IVersion>(symbol));
-      if (!version) {
-        throw std::runtime_error("Cannot get MDL SDK library version");
-      } else {
-        throw std::runtime_error(
-            "Cannot get INeuray interface from mi_factory, either there is a version mismatch or the interface has already been acquired: "s
-            "Expected version is " MI_NEURAYLIB_PRODUCT_VERSION_STRING
-            ", library version is "
-            + version->get_product_version());
-      }
-    }
-
-    // Get the MDL configuration component so main path can be added.
-    auto mdlConfiguration = make_handle(
-        m_neuray->get_api_component<mi::neuraylib::IMdl_configuration>());
-    mdlConfiguration->add_mdl_system_paths();
-    mdlConfiguration->add_mdl_user_paths();
-
+    // Report through the instance's logger, so this Core's own messages do
+    // not silently fall back to stderr.
     auto loggingConfig = make_handle(
         m_neuray->get_api_component<mi::neuraylib::ILogging_configuration>());
-    if (logger) {
-      loggingConfig->set_receiving_logger(logger);
-    } else {
-      logger = loggingConfig->get_receiving_logger();
-    }
-
-    m_logger = logger;
-
-    auto pluginConf = make_handle(
-        m_neuray->get_api_component<mi::neuraylib::IPlugin_configuration>());
-    if (mi::Sint32 res = pluginConf->load_plugin_library(
-            "nv_openimageio" MI_BASE_DLL_FILE_EXT);
-        res != 0) {
-      logMessage(mi::base::MESSAGE_SEVERITY_WARNING,
-          "Failed to load the nv_openimageio plugin");
-    }
-    if (mi::Sint32 res =
-            pluginConf->load_plugin_library("dds" MI_BASE_DLL_FILE_EXT);
-        res != 0) {
-      logMessage(
-          mi::base::MESSAGE_SEVERITY_WARNING, "Failed to load the dds plugin");
-    }
-
-    m_neuray->start();
+    m_logger = make_handle(loggingConfig->get_receiving_logger());
+  } else {
+    // A supplied sink is offered to the shared instance as its receiving
+    // logger: the first Core in installs it, later ones leave it alone, since
+    // the SDK takes only one per instance. That governs where the SDK's own
+    // diagnostics go.
+    //
+    // This Core keeps its own sink regardless, so the messages VisRTX logs
+    // itself -- which never pass through the SDK's logger -- still reach the
+    // device they belong to. Only Cores given no sink fall back to the
+    // instance's.
+    if (logger)
+      m_logger = mi::base::make_handle_dup(logger);
+    m_shared = detail::acquireSharedNeuray(m_logger.get());
+    m_neuray = mi::base::make_handle_dup(m_shared->neuray.get());
+    if (!m_logger.is_valid_interface())
+      m_logger = mi::base::make_handle_dup(m_shared->logger.get());
   }
 
   // Get the global scope from the database
@@ -194,12 +461,12 @@ Core::~Core()
   m_executionContext = {};
   m_mdlFactory = {};
   m_globalScope = {};
-  if (m_dllHandle) {
-    m_neuray->shutdown();
-    m_neuray = {};
-    freeLibrary(m_dllHandle);
-  }
-  m_dllHandle = {};
+  if (m_neuray.is_valid_interface())
+    detail::SearchPathRegistry::instance().forget(m_neuray.get(), this);
+  m_logger = {};
+  m_neuray = {};
+  // Shuts down and unloads the SDK if this was the last live Core.
+  m_shared = {};
 }
 
 mi::neuraylib::IScope *Core::createScope(
@@ -481,10 +748,35 @@ mi::neuraylib::ICompiled_material *Core::getCompiledMaterial(
   return compiledMaterial;
 }
 
-const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
+const mi::neuraylib::ITarget_code *Core::getSurfacePtxTargetCode(
     const mi::neuraylib::ICompiled_material *compiledMaterial,
     mi::neuraylib::ITransaction *transaction)
 {
+  return compileTarget(compiledMaterial, transaction, TargetRole::Surface);
+}
+
+const mi::neuraylib::ITarget_code *Core::getVolumePtxTargetCode(
+    const mi::neuraylib::ICompiled_material *compiledMaterial,
+    mi::neuraylib::ITransaction *transaction,
+    VolumePhase &phase)
+{
+  if (phase == VolumePhase::DirectionalBias) {
+    if (auto code = compileTarget(
+            compiledMaterial, transaction, TargetRole::VolumeDirectionalBias))
+      return code;
+    logMessage(mi::base::MESSAGE_SEVERITY_WARNING,
+        "Directional MDL volume target failed; retrying without bias");
+    phase = VolumePhase::Isotropic;
+  }
+  return compileTarget(compiledMaterial, transaction, TargetRole::Volume);
+}
+
+const mi::neuraylib::ITarget_code *Core::compileTarget(
+    const mi::neuraylib::ICompiled_material *compiledMaterial,
+    mi::neuraylib::ITransaction *transaction,
+    TargetRole role)
+{
+  const bool volume = role != TargetRole::Surface;
   auto backendApi = make_handle(
       m_neuray->get_api_component<mi::neuraylib::IMdl_backend_api>());
 
@@ -495,8 +787,11 @@ const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
 
   ptxBackend->set_option(
       "num_texture_spaces", std::to_string(kNumTextureSpaces).c_str());
-  ptxBackend->set_option(
-      "num_texture_results", std::to_string(kNumTextureResults).c_str());
+  // Volume lookups have observable validation effects. Do not pre-evaluate
+  // expressions into the initializer's texture-result cache, or strictly
+  // evaluate both DAG ternary arms: an MDL presence guard must remain lazy.
+  ptxBackend->set_option("num_texture_results",
+      std::to_string(volume ? 0 : kNumTextureResults).c_str());
   ptxBackend->set_option_binary("llvm_renderer_module", nullptr, 0);
   ptxBackend->set_option("visible_functions", "");
 
@@ -505,16 +800,25 @@ const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
   ptxBackend->set_option("lambda_return_mode", "value");
   ptxBackend->set_option("texture_runtime_with_derivs", "off");
   ptxBackend->set_option("inline_aggressively", "on");
+  if (volume)
+    ptxBackend->set_option("eval_dag_ternary_strictly", "off");
   ptxBackend->set_option("opt_level", "2");
   ptxBackend->set_option("enable_exceptions", "off");
   // Generate the BSDF auxiliary function (albedo + normal) so the albedo AOV /
   // denoiser guide reads a faithful diffuse+glossy albedo straight from the
   // compiled material, instead of distilling to a `diffuse` proxy.
   ptxBackend->set_option("enable_auxiliary", "on");
+  // Keep shading normals valid for the viewer through the renderer's
+  // adapt_normal (MDLTexture_ptx.cu), as the native physicallyBased shader
+  // does.
+  ptxBackend->set_option("use_renderer_adapt_normal", "on");
 
   // Generate init, surface scattering, surface emission
   // (emission/intensity/mode), volume scattering and cutout opacity.
-  static mi::neuraylib::Target_function_description materialFunctions[] = {
+  // Not static: add_material() writes function_index/return_code back into each
+  // entry, so a shared instance would be a data race across parallel compile
+  // jobs (ADR 0009). A per-call array keeps each job's writes private.
+  mi::neuraylib::Target_function_description materialFunctions[] = {
       {"init", "mdlInit"},
       {"thin_walled", "mdlThinWalled"},
 
@@ -528,6 +832,16 @@ const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
       {"geometry.cutout_opacity", "mdlOpacity"},
   };
 
+  mi::neuraylib::Target_function_description volumeFunctions[] = {
+      {"init", "mdlVolumeInit"},
+      {"volume.absorption_coefficient", "mdlVolumeAbsorption"},
+      {"volume.scattering_coefficient", "mdlVolumeScattering"},
+      {"volume.emission_intensity", "mdlVolumeEmission"},
+      {"volume.scattering.directional_bias", "mdlVolumeDirectionalBias"},
+  };
+  if (volume)
+    executionContext->set_option("include_geometry_normal", false);
+
   // Generate target code for the compiled material
   auto linkUnit = make_handle(
       ptxBackend->create_link_unit(transaction, executionContext.get()));
@@ -535,20 +849,39 @@ const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
   // Add main material functions. `surface.scattering` also emits the BSDF
   // auxiliary function (mdlBsdf_auxiliary: albedo + normal) because
   // enable_auxiliary is on.
-  linkUnit->add_material(compiledMaterial,
-      std::data(materialFunctions),
-      std::size(materialFunctions),
+  // The default VDF and compound graphs have no elemental bias expression.
+  const auto volumeCount = std::size(volumeFunctions)
+      - (role == TargetRole::VolumeDirectionalBias ? 0 : 1);
+  // A directional bundle is speculative. Report its SDK diagnostic as a
+  // warning; the independent mandatory bundle reports errors normally.
+  auto checkContext = [&] {
+    if (role == TargetRole::VolumeDirectionalBias
+        && executionContext->get_error_messages_count() != 0) {
+      for (mi::Size i = 0; i < executionContext->get_error_messages_count();
+          ++i) {
+        auto msg = make_handle(executionContext->get_error_message(i));
+        logMessage(mi::base::MESSAGE_SEVERITY_WARNING,
+            "Optional directional MDL volume target: {}",
+            msg->get_string());
+      }
+      return false;
+    }
+    return logExecutionContextMessages(executionContext.get());
+  };
+  const auto result = linkUnit->add_material(compiledMaterial,
+      volume ? std::data(volumeFunctions) : std::data(materialFunctions),
+      volume ? volumeCount : std::size(materialFunctions),
       executionContext.get());
 
-  if (!logExecutionContextMessages(executionContext.get()))
+  if (!checkContext() || result != 0)
     return {};
 
-  auto targetCode =
-      ptxBackend->translate_link_unit(linkUnit.get(), executionContext.get());
-  if (!logExecutionContextMessages(executionContext.get()))
+  auto targetCode = make_handle(
+      ptxBackend->translate_link_unit(linkUnit.get(), executionContext.get()));
+  if (!checkContext())
     return {};
 
-  return targetCode;
+  return targetCode.extract();
 }
 
 bool Core::logExecutionContextMessages(
@@ -588,25 +921,15 @@ auto Core::getLogger() const -> mi::base::ILogger *
 
 auto Core::setMdlSearchPaths(nonstd::span<std::filesystem::path> paths) -> void
 {
-  auto mdlConfiguration = make_handle(
-      m_neuray->get_api_component<mi::neuraylib::IMdl_configuration>());
-  mdlConfiguration->clear_mdl_paths();
-  for (const auto &path : paths) {
-    mdlConfiguration->add_mdl_path(path.generic_string().c_str());
-  }
-  mdlConfiguration->add_mdl_system_paths();
-  mdlConfiguration->add_mdl_user_paths();
+  detail::SearchPathRegistry::instance().setMdlPaths(
+      m_neuray.get(), this, {std::cbegin(paths), std::cend(paths)});
 }
 
 auto Core::setMdlResourceSearchPaths(nonstd::span<std::filesystem::path> paths)
     -> void
 {
-  auto mdlConfiguration = make_handle(
-      m_neuray->get_api_component<mi::neuraylib::IMdl_configuration>());
-  mdlConfiguration->clear_resource_paths();
-  for (const auto &path : paths) {
-    mdlConfiguration->add_resource_path(path.string().c_str());
-  }
+  detail::SearchPathRegistry::instance().setResourcePaths(
+      m_neuray.get(), this, {std::cbegin(paths), std::cend(paths)});
 }
 
 auto Core::resolveResource(std::string_view resourceId,

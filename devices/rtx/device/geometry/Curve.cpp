@@ -37,7 +37,10 @@ namespace visrtx {
 
 Curve::Curve(DeviceGlobalState *d)
     : Geometry(d), m_index(this), m_vertexPosition(this), m_vertexRadius(this)
-{}
+{
+  declarePreparationParameters(
+      {"primitive.index", "vertex.position", "vertex.radius", "radius"});
+}
 
 Curve::~Curve() = default;
 
@@ -51,25 +54,26 @@ void Curve::commitParameters()
   commitAttributes("vertex.", m_vertexAttributes);
 }
 
-void Curve::finalize()
+bool Curve::prepare()
 {
   if (!m_vertexPosition) {
     reportMessage(ANARI_SEVERITY_WARNING,
         "missing required parameter 'vertex.position' on curve geometry");
-    return;
+    return false;
   }
 
   reportMessage(ANARI_SEVERITY_DEBUG,
       "finalizing %s curve geometry",
       m_index ? "indexed" : "soup");
 
-  computeIndices();
-  computeRadii();
+  if (!computeIndices() || !computeRadii()
+      || !deviceState()->preparation.finish(this))
+    return false;
 
   m_vertexBufferPtr = (CUdeviceptr)m_vertexPosition->begin(AddressSpace::GPU);
-  m_radiusBufferPtr = (CUdeviceptr)m_generatedRadii.dataDevice();
+  m_radiusBufferPtr = (CUdeviceptr)m_radii;
 
-  upload();
+  return true;
 }
 
 void Curve::populateBuildInput(OptixBuildInput &buildInput) const
@@ -88,8 +92,8 @@ void Curve::populateBuildInput(OptixBuildInput &buildInput) const
   curveArray.widthBuffers = &m_radiusBufferPtr;
 
   curveArray.indexStrideInBytes = sizeof(uint32_t);
-  curveArray.numPrimitives = m_generatedIndices.size();
-  curveArray.indexBuffer = (CUdeviceptr)m_generatedIndices.dataDevice();
+  curveArray.numPrimitives = m_numPrimitives;
+  curveArray.indexBuffer = (CUdeviceptr)m_indices;
 
   curveArray.normalBuffers = 0;
   curveArray.normalStrideInBytes = 0;
@@ -105,32 +109,30 @@ bool Curve::isValid() const
   return m_vertexPosition;
 }
 
-void Curve::computeIndices()
+bool Curve::computeIndices()
 {
+  m_numPrimitives = m_index ? m_index->size() : m_vertexPosition->size() / 2;
   if (m_index) {
-    m_generatedIndices.resize(m_index->size());
-    std::copy(m_index->beginAs<uint32_t>(),
-        m_index->endAs<uint32_t>(),
-        m_generatedIndices.begin());
-  } else {
-    m_generatedIndices.resize(m_vertexPosition->size() / 2);
-    std::iota(m_generatedIndices.begin(), m_generatedIndices.end(), 0);
+    m_indices = m_index->beginAs<uint32_t>(AddressSpace::GPU);
+    return true;
   }
-  m_generatedIndices.upload();
+  if (!generateCurveIndices(this, m_numPrimitives, m_generatedIndices))
+    return false;
+  m_indices = m_generatedIndices.ptrAs<uint32_t>();
+  return true;
 }
 
-void Curve::computeRadii()
+bool Curve::computeRadii()
 {
   if (m_vertexRadius) {
-    m_generatedRadii.resize(m_vertexRadius->totalCapacity());
-    std::copy(m_vertexRadius->dataAs<float>(),
-        m_vertexRadius->dataAs<float>() + m_vertexRadius->totalCapacity(),
-        m_generatedRadii.begin());
-  } else {
-    m_generatedRadii.resize(m_vertexPosition->size());
-    std::fill(m_generatedRadii.begin(), m_generatedRadii.end(), m_globalRadius);
+    m_radii = m_vertexRadius->beginAs<float>(AddressSpace::GPU);
+    return true;
   }
-  m_generatedRadii.upload();
+  if (!generateCurveRadii(
+          this, m_vertexPosition->size(), m_globalRadius, m_generatedRadii))
+    return false;
+  m_radii = m_generatedRadii.ptrAs<float>();
+  return true;
 }
 
 GeometryGPUData Curve::gpuData() const
@@ -140,8 +142,8 @@ GeometryGPUData Curve::gpuData() const
 
   auto &curve = retval.curve;
   curve.vertices = m_vertexPosition->beginAs<vec3>(AddressSpace::GPU);
-  curve.indices = m_generatedIndices.dataDevice();
-  curve.radii = m_generatedRadii.dataDevice();
+  curve.indices = m_indices;
+  curve.radii = m_radii;
   populateAttributeDataSet(m_vertexAttributes, curve.vertexAttr);
 
   return retval;

@@ -29,9 +29,11 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <cmath>
 #include "Frame.h"
 #include "gpu/gpu_tonemap.h"
 #include "gpu/gpu_util.h"
+#include "gpu/renderer/background.h"
 #include "utility/instrument.h"
 // std
 #include <algorithm>
@@ -315,19 +317,12 @@ __global__ void compositeBackground(vec4 *__restrict__ accumColor,
 
   const vec2 uv = (vec2(px, py) + 0.5f) * invSize;
 
-  vec4 bg;
-  if (renderer.backgroundMode == BackgroundMode::COLOR) {
-    bg = renderer.background.color;
-  } else {
-    const auto s = tex2D<float4>(renderer.background.texobj, uv.x, uv.y);
-    bg = vec4(s.x, s.y, s.z, s.w);
-  }
+  const vec4 bg = screenBackground(renderer, uv);
 
   vec3 rgb = vec3(rendered);
   float alpha = rendered.a;
 
-  const bool premultiplyBg = renderer.premultiplyBackground;
-  accumulateValue(rgb, premultiplyBg ? vec3(bg) * bg.a : vec3(bg), alpha);
+  accumulateValue(rgb, vec3(bg), alpha);
   accumulateValue(alpha, bg.a, alpha);
 
   vec4 rgba = vec4(rgb, alpha);
@@ -384,24 +379,31 @@ bool isValidNormalType(ANARIDataType t)
 
 // Resolve accumulated albedo (sum over samples) or normal (unnormalized sum)
 // into the channel's mapped representation. `out` is tightly packed with
-// `anari::sizeOf(type)` bytes per pixel.
+// `anari::sizeOf(type)` bytes per pixel. Normalizes by the same per-pixel
+// sample count and source pixel as the color and denoiser-input kernels.
 __global__ void resolveVec3Channel(const vec3 *__restrict__ accum,
     uint8_t *__restrict__ out,
-    uint32_t numPixels,
+    uvec2 size,
     ANARIDataType type,
     bool isNormal,
-    float invFrameID)
+    int frameID,
+    int checkerboardID)
 {
   const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= numPixels)
+  if (idx >= size.x * size.y)
     return;
 
-  vec3 v = accum[idx];
-  if (isNormal) {
-    const float len = glm::length(v);
-    v = len > 0.f ? v / len : vec3(0.f);
-  } else {
-    v *= invFrameID;
+  uint32_t srcIdx;
+  int divisor;
+  vec3 v(0.f);
+  if (resolveSample(idx, size, frameID, checkerboardID, srcIdx, divisor)) {
+    v = accum[srcIdx];
+    if (isNormal) {
+      const float len = glm::length(v);
+      v = len > 0.f ? v / len : vec3(0.f);
+    } else {
+      v *= 1.0f / float(divisor);
+    }
   }
 
   switch (type) {
@@ -430,6 +432,10 @@ __global__ void resolveVec3Channel(const vec3 *__restrict__ accum,
 
 Frame::Frame(DeviceGlobalState *d) : helium::BaseFrame(d), m_denoiser(d)
 {
+  // Preparation can reject the first render before newFrame() initializes it.
+  data().fb.frameID = 0;
+  data().mdlAnimationTime = 0.f;
+  data().fb.checkerboardID = -1;
   cudaEventCreate(&m_eventStart);
   cudaEventCreate(&m_eventEnd);
 
@@ -468,6 +474,15 @@ void Frame::commitParameters()
   m_colorType =
       getParam<ANARIDataType>("channel.color", ANARI_UFIXED8_RGBA_SRGB);
   auto &hd = data();
+  const float animationTime = getParam<float>("mdl.animationTime", 0.f);
+  if (!std::isfinite(animationTime)) {
+    reportMessage(
+        ANARI_SEVERITY_WARNING, "mdl.animationTime must be finite; using zero");
+  }
+  const float finiteTime = std::isfinite(animationTime) ? animationTime : 0.f;
+  if (hd.mdlAnimationTime != finiteTime)
+    m_mdlAnimationTimeChanged = true;
+  hd.mdlAnimationTime = finiteTime;
   hd.fb.size = getParam<uvec2>("size", uvec2(10));
   m_depthType = getParam<ANARIDataType>("channel.depth", ANARI_UNKNOWN);
   m_primIDType = getParam<ANARIDataType>("channel.primitiveId", ANARI_UNKNOWN);
@@ -600,9 +615,12 @@ bool Frame::getProperty(const std::string_view &name,
   if (type == ANARI_FLOAT32 && name == "duration") {
     if (flags & ANARI_WAIT)
       wait();
-    cudaEventElapsedTime(&m_duration, m_eventStart, m_eventEnd);
-    m_duration /= 1000;
-    helium::writeToVoidP(ptr, m_duration);
+    float milliseconds = 0.f;
+    if (m_hasFrameDuration
+        && cudaEventElapsedTime(&milliseconds, m_eventStart, m_eventEnd)
+            != cudaSuccess)
+      return false;
+    helium::writeToVoidP(ptr, milliseconds / 1000.f);
     return true;
   } else if (type == ANARI_INT32 && name == "numSamples") {
     if (flags & ANARI_WAIT)
@@ -648,10 +666,6 @@ void Frame::renderFrame()
   state.commitBuffer.flush();
   instrument::rangePop(); // flush commits
 
-  instrument::rangePush("flush array uploads");
-  state.uploadBuffer.flush();
-  instrument::rangePop(); // flush array uploads
-
   if (!isValid()) {
     std::string problemMsg = "<unknown>";
     if (!m_renderer)
@@ -678,6 +692,12 @@ void Frame::renderFrame()
   instrument::rangePop(); // rebuild BVHs
   instrument::rangePop(); // update scene
 
+  if (m_world->preparationFailed()) {
+    reportMessage(ANARI_SEVERITY_ERROR,
+        "skipping render after geometry preprocessing failure");
+    return;
+  }
+
   bool wasDenoising = m_denoise;
   bool wasDenoisingUsingAlbedo = m_denoiseUsingAlbedo;
   bool wasDenoisingUsingNormal = m_denoiseUsingNormal;
@@ -703,8 +723,22 @@ void Frame::renderFrame()
   if (!m_nextFrameReset && sampleLimit > 0 && hd.fb.frameID >= sampleLimit)
     return;
 
+  m_hasFrameDuration = false;
   cudaEventRecord(m_eventStart, state.stream);
 
+  // Select the pipeline and its matching SBT before consuming a reset or
+  // advancing sample state. A failed MDL build skips this launch.
+  const auto pipeline = m_renderer->pipeline();
+  if (!pipeline) {
+    // The build reported its error. A cached failure must stay silent and
+    // leave any pending accumulation reset for newFrame() on a real launch.
+    m_frameMappedOnce = true; // No open map ranges for mapColorBuffer to close.
+    instrument::rangePop(); // frame setup
+    instrument::rangePop(); // Frame::renderFrame()
+    instrument::rangePop(); // frame + map
+    return;
+  }
+  const auto *sbt = m_renderer->sbt();
   m_renderer->populateFrameData(hd);
   m_camera->populateFrameData(hd.camera, hd.fb.size);
   hd.world = m_world->gpuData();
@@ -721,6 +755,16 @@ void Frame::renderFrame()
     hd.fb.buffers.trimTopK = nullptr;
   }
 
+  const auto registryUpload = state.registry.upload(state.preparationStream);
+  if (registryUpload != cudaSuccess) {
+    reportMessage(ANARI_SEVERITY_ERROR,
+        "skipping render after registry upload failure: %s",
+        cudaGetErrorString(registryUpload));
+    instrument::rangePop(); // frame setup
+    instrument::rangePop(); // Frame::renderFrame()
+    instrument::rangePop(); // frame + map
+    return;
+  }
   hd.registry.samplers = state.registry.samplers.devicePtr();
   hd.registry.geometries = state.registry.geometries.devicePtr();
   hd.registry.materials = state.registry.materials.devicePtr();
@@ -740,12 +784,30 @@ void Frame::renderFrame()
   upload();
   instrument::rangePop(); // Frame::upload()
 
+  // Frame/renderer uploads still use legacy default-stream copies. Registries
+  // are already complete on the preparation stream; finish the remaining
+  // producers before tracing.
+  const auto publication = cudaStreamSynchronize(nullptr);
+  if (publication != cudaSuccess) {
+    // newFrame() already advanced the checkerboard phase and may have cleared
+    // accumulation buffers. Restart rather than consuming an unrendered tile
+    // or restoring counters over buffers whose previous contents are gone.
+    m_nextFrameReset = true;
+    reportMessage(ANARI_SEVERITY_ERROR,
+        "skipping render after GPU publication failure: %s",
+        cudaGetErrorString(publication));
+    instrument::rangePop(); // render all frames
+    instrument::rangePop(); // Frame::renderFrame()
+    instrument::rangePop(); // frame + map
+    return;
+  }
+
   instrument::rangePush("optixLaunch()");
-  OPTIX_CHECK(optixLaunch(m_renderer->pipeline(),
+  OPTIX_CHECK(optixLaunch(pipeline,
       state.stream,
       (CUdeviceptr)deviceData(),
       payloadBytes(),
-      m_renderer->sbt(),
+      sbt,
       checkerboarding() ? (hd.fb.size.x + 1) / 2 : hd.fb.size.x,
       checkerboarding() ? (hd.fb.size.y + 1) / 2 : hd.fb.size.y,
       1));
@@ -840,6 +902,7 @@ void Frame::renderFrame()
 
   instrument::rangePop(); // render all frames
   cudaEventRecord(m_eventEnd, state.stream);
+  m_hasFrameDuration = true;
   instrument::rangePop(); // Frame::renderFrame()
   instrument::rangePush("time until FB map");
 }
@@ -1059,16 +1122,18 @@ void Frame::resolveVec3Buffer(const DeviceBuffer &accum,
     bool isNormal)
 {
   auto &state = *deviceState();
-  const uint32_t nPixels = uint32_t(numPixels());
+  const auto &fb = data().fb;
+  const uint32_t nPixels = fb.size.x * fb.size.y;
   const uint32_t blockSize = 256;
   const uint32_t gridSize = (nPixels + blockSize - 1) / blockSize;
   resolveVec3Channel<<<gridSize, blockSize, 0, state.stream>>>(
       accum.ptrAs<vec3>(),
       out.dataDevice(),
-      nPixels,
+      fb.size,
       type,
       isNormal,
-      m_invFrameID);
+      fb.frameID,
+      fb.checkerboardID);
 }
 
 void *Frame::mapAlbedoBuffer(bool gpu)
@@ -1119,22 +1184,22 @@ void Frame::checkAccumulationReset()
     m_lastRenderedAccumulationVersion = m_applicationAccumulationVersion;
     m_nextFrameReset = true;
   } else if (!m_manualAccumulationRestart) { // automatic accumulation restart
+    // Array unmaps invalidate observing objects; their finalizations reset
+    // accumulation along with ordinary parameter changes.
     if (m_lastCommitFlushOccured
         < state.commitBuffer.lastObjectFinalization()) {
       m_lastCommitFlushOccured = state.commitBuffer.lastObjectFinalization();
       m_nextFrameReset = true;
     }
-    if (m_lastUploadFlushOccured < state.uploadBuffer.lastUpload()) {
-      m_lastUploadFlushOccured = state.uploadBuffer.lastUpload();
-      m_nextFrameReset = true;
-    }
   }
+  m_nextFrameReset |= m_mdlAnimationTimeChanged;
 }
 
 void Frame::newFrame()
 {
   auto &hd = data();
   if (m_nextFrameReset) {
+    m_mdlAnimationTimeChanged = false;
     hd.fb.frameID = 0;
     hd.fb.checkerboardID = checkerboarding() ? 0 : -1;
     m_nextFrameReset = false;
@@ -1207,7 +1272,6 @@ void Frame::newFrame()
         checkerboarding() ? ((hd.fb.checkerboardID + 1) & 0x3) : -1;
   }
 
-  hd.fb.invFrameID = m_invFrameID = 1.f / (hd.fb.frameID + 1);
   m_frameChanged = false;
 }
 

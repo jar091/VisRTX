@@ -30,16 +30,42 @@
  */
 
 #include <cuda_runtime_api.h>
+#include <thrust/execution_policy.h>
+#include <thrust/reduce.h>
+#include <thrust/transform_reduce.h>
 #include <limits>
+
+// Thrust can bring in the Windows OPAQUE macro, which clashes with AlphaMode.
+#ifdef OPAQUE
+#undef OPAQUE
+#endif
+
 #include "UniformGrid.h"
 #include "UniformGridAccessors.h"
 #include "gpu/gpu_math.h"
 #include "gpu/gpu_objects.h"
+#include "gpu/nvdbTraversal.h"
 
 namespace visrtx {
 
+namespace {
+
+// CUB in CUDA 12.4 queries the reduction operator's return type on the host.
+struct UnionValueRanges
+{
+  VISRTX_HOST_DEVICE box1 operator()(box1 a, box1 b) const;
+};
+
+VISRTX_HOST_DEVICE box1 UnionValueRanges::operator()(box1 a, box1 b) const
+{
+  return box1{fminf(a.lower, b.lower), fmaxf(a.upper, b.upper)};
+}
+
+} // namespace
+
 // Defined in UniformGridCustom.cu (a separate TU so it can include the custom
 // sampler dispatch header). Default stream; the cudaFree below synchronizes.
+bool hasConservativeCustomValueRanges();
 void launchCustomValueRanges(box1 *valueRanges,
     ivec3 mcDims,
     box3 objectBounds,
@@ -93,7 +119,48 @@ __global__ void computeOpacityBoundsGPU(float2 *opacityBounds,
   opacityBounds[threadID] = float2{minOpacity, maxOpacity};
 }
 
-template <typename VoxelAccessor>
+// Only publish index bins as object-space bins when the sampler's *float*
+// inverse map agrees with the traversal box. A positive diagonal affine map's
+// discrepancy from iMin + u*N is linear, so its extrema are at the two ends.
+// Reflections, shears, rotations and coarse float coordinates take the global
+// union. Ray-dependent errors are separately bounded by nvdbRayFitsApron.
+static bool nvdbBinsAligned(const NvdbDomain &grid, box3 bounds)
+{
+  const auto &map = grid.map;
+  const auto &bbox = grid.indexBounds;
+  constexpr double eps = std::numeric_limits<float>::epsilon();
+  for (int i = 0; i < 3; ++i) {
+    const double inv = map.mInvMatF[4 * i];
+    for (int j = 0; j < 3; ++j)
+      if (j != i && map.mInvMatF[3 * i + j] != 0.f)
+        return false;
+    if (!(inv > 0.) || !std::isnormal(map.mInvMatF[4 * i]))
+      return false;
+    const double lo = bounds.lower[i], hi = bounds.upper[i];
+    const double n = double(bbox.max()[i]) - bbox.min()[i] + 1.;
+    const double t = map.mVecF[i];
+    const double mismatch = std::max(std::abs((lo - t) * inv - bbox.min()[i]),
+        std::abs((hi - t) * inv - (double(bbox.max()[i]) + 1.)));
+    // Error budget in voxels. For a diagonal map, float worldToIndexF
+    // subtracts and multiplies; centering subtracts, scales and adds the
+    // index origin (including the rounded node scale). The old 16-epsilon
+    // envelope covers these operations and world-coordinate rounding.
+    const double worldMagnitude =
+        std::max(std::abs(lo), std::abs(hi)) + std::abs(t);
+    if (worldMagnitude > std::numeric_limits<float>::max())
+      return false; // subtraction before applying the float inverse may
+                    // overflow
+    const double magnitude =
+        1. + n + std::abs(double(bbox.min()[i])) + worldMagnitude * inv;
+    const double ftz = std::numeric_limits<float>::min() * (1. + inv);
+    const double roundoff = 16. * (eps * magnitude + ftz);
+    if (!(hi > lo && mismatch + roundoff < .25))
+      return false;
+  }
+  return true;
+}
+
+template <typename VoxelAccessor, bool regularNvdb = false>
 __global__ void computeValueRangesGPU(box1 *valueRanges,
     ivec3 mcDims,
     ivec3 fieldDims,
@@ -114,12 +181,30 @@ __global__ void computeValueRangesGPU(box1 *valueRanges,
 
   // Field voxel range covered by this macrocell, with 1-voxel margin
   // to account for trilinear interpolation across macrocell boundaries
-  const vec3 normLo = vec3(mcID) / vec3(mcDims);
-  const vec3 normHi = vec3(mcID + ivec3(1)) / vec3(mcDims);
-  const ivec3 voxelLo = glm::max(
-      ivec3(0), ivec3(glm::floor(normLo * vec3(fieldDims))) - ivec3(1));
-  const ivec3 voxelHi = glm::min(
-      fieldDims - ivec3(1), ivec3(glm::ceil(normHi * vec3(fieldDims))));
+  ivec3 voxelLo, voxelHi;
+  if constexpr (regularNvdb) {
+    // Same normalized partition as GridTraversal, not fixed 8-voxel bricks.
+    // Cell samples live at i+.5; node samples span [0,N-1]. Enclose both
+    // nearest and linear stencils, allowing half a voxel for the alignment
+    // test above, then apply the sampler's boundary clamp. Accessor adds the
+    // signed bbox origin and returns background for absent voxels.
+    const bool cell = sfgd->data.nvdbRegular.cellCentered;
+    for (int a = 0; a < 3; ++a) {
+      const int span = cell ? fieldDims[a] : fieldDims[a] - 1;
+      const double step = double(span) / mcDims[a];
+      const double shift = cell ? -.5 : 0.;
+      voxelLo[a] = glm::max(0, int(floor(mcID[a] * step + (shift - .5))));
+      voxelHi[a] = glm::min(
+          fieldDims[a] - 1, int(ceil((mcID[a] + 1) * step + (shift + .5))));
+    }
+  } else {
+    const vec3 normLo = vec3(mcID) / vec3(mcDims);
+    const vec3 normHi = vec3(mcID + ivec3(1)) / vec3(mcDims);
+    voxelLo = glm::max(
+        ivec3(0), ivec3(glm::floor(normLo * vec3(fieldDims))) - ivec3(1));
+    voxelHi = glm::min(
+        fieldDims - ivec3(1), ivec3(glm::ceil(normHi * vec3(fieldDims))));
+  }
 
   float lo = std::numeric_limits<float>::infinity();
   float hi = -std::numeric_limits<float>::infinity();
@@ -136,6 +221,20 @@ __global__ void computeValueRangesGPU(box1 *valueRanges,
     }
   }
 
+  if constexpr (regularNvdb) {
+    if (lo < hi
+        && sfgd->data.nvdbRegular.filter == SpatialFieldFilter::Linear) {
+      // Three nested float lerps (including signed data). Relax the extrema,
+      // not the density itself. Exactly constant / empty cells stay exact.
+      const float margin = 16.f
+          * fmaxf(std::numeric_limits<float>::min(),
+              std::numeric_limits<float>::epsilon()
+                  * fmaxf(fabsf(lo), fabsf(hi)));
+      const float largest = std::numeric_limits<float>::max();
+      lo = fmaxf(-largest, lo - margin);
+      hi = fminf(largest, hi + margin);
+    }
+  }
   if (lo <= hi) {
     valueRanges[threadID].lower = lo;
     valueRanges[threadID].upper = hi;
@@ -150,6 +249,11 @@ size_t UniformGrid::numCells() const
   return m_dims.x * size_t(m_dims.y) * m_dims.z;
 }
 
+size_t UniformGrid::numRanges() const
+{
+  return numCells() + size_t(hasLocalNvdbRanges());
+}
+
 void UniformGrid::init(ivec3 dims, box3 objectBounds)
 {
   m_fieldDims = dims;
@@ -160,47 +264,61 @@ void UniformGrid::init(ivec3 dims, box3 objectBounds)
 
   size_t n = numCells();
 
-  cudaFree(m_valueRanges);
-  cudaFree(m_opacityBounds);
-
-  cudaMalloc(&m_valueRanges, n * sizeof(box1));
-  cudaMalloc(&m_opacityBounds, n * sizeof(float2));
+  cleanup();
+  // Reserve one extra range for local NanoVDB rays that fail the probe bound.
+  cudaMalloc(&m_valueRanges, (n + 1) * sizeof(box1));
 }
 
-void UniformGrid::computeValueRanges(const SpatialFieldGPUData &sfgd)
+bool UniformGrid::computeValueRanges(
+    const SpatialFieldGPUData &sfgd, const NvdbDomain *regularNvdb)
 {
+  m_densityRanges = DensityRanges::Unavailable;
+  m_densityMax = -1.f;
+  if (!m_valueRanges)
+    return false;
   size_t numMCs = numCells();
   if (numMCs == 0 || !m_valueRanges)
-    return;
+    return false;
   size_t numThreads = 1024;
 
   // Temporary device upload — we don't have access to the framedata store
   SpatialFieldGPUData *sfgdDevice = {};
-  cudaMalloc(&sfgdDevice, sizeof(sfgd));
-  cudaMemcpy(sfgdDevice, &sfgd, sizeof(sfgd), cudaMemcpyHostToDevice);
+  if (cudaMalloc(&sfgdDevice, sizeof(sfgd)) != cudaSuccess)
+    return false;
+  if (cudaMemcpy(sfgdDevice, &sfgd, sizeof(sfgd), cudaMemcpyHostToDevice)
+      != cudaSuccess) {
+    cudaFree(sfgdDevice);
+    return false;
+  }
 
-#define LAUNCH_BUILD_GRID(Accessor)                                            \
-  computeValueRangesGPU<Accessor><<<iDivUp(numMCs, numThreads), numThreads>>>( \
-      m_valueRanges, m_dims, m_fieldDims, sfgdDevice)
+#define LAUNCH_BUILD_GRID(...)                                                 \
+  computeValueRangesGPU<__VA_ARGS__>                                           \
+      <<<iDivUp(numMCs, numThreads), numThreads>>>(                            \
+          m_valueRanges, m_dims, m_fieldDims, sfgdDevice)
 
+  // Index-space voxel bins do not in general coincide with object-space
+  // macrocells for rectilinear or transformed NanoVDB grids. Their union is
+  // nevertheless conservative. Do not use a per-index-bin max there.
+  DensityRanges ranges = DensityRanges::Global;
   switch (sfgd.samplerCallableIndex) {
   case SbtCallableEntryPoints::SpatialFieldSamplerRegular:
+    ranges = DensityRanges::Local;
     LAUNCH_BUILD_GRID(SpatialFieldAccessor<cudaTextureObject_t>);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerNvdbFp4:
-    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<nanovdb::Fp4>);
+    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<nanovdb::Fp4>, true);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerNvdbFp8:
-    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<nanovdb::Fp8>);
+    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<nanovdb::Fp8>, true);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerNvdbFp16:
-    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<nanovdb::Fp16>);
+    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<nanovdb::Fp16>, true);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerNvdbFpN:
-    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<nanovdb::FpN>);
+    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<nanovdb::FpN>, true);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerNvdbFloat:
-    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<float>);
+    LAUNCH_BUILD_GRID(NvdbSpatialFieldAccessor<float>, true);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerRectilinear:
     LAUNCH_BUILD_GRID(StructuredRectilinearAccessor);
@@ -221,25 +339,83 @@ void UniformGrid::computeValueRanges(const SpatialFieldGPUData &sfgd)
     LAUNCH_BUILD_GRID(NvdbRectilinearSpatialFieldAccessor<float>);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerCustom:
+    ranges = hasConservativeCustomValueRanges() ? DensityRanges::Local
+                                                : DensityRanges::Unavailable;
     launchCustomValueRanges(
         m_valueRanges, m_dims, m_objectBounds, sfgdDevice, /*stream=*/0);
     break;
   default:
+    ranges = DensityRanges::Unavailable;
     break;
   }
 
 #undef LAUNCH_BUILD_GRID
 
-  cudaFree(sfgdDevice);
+  const auto launch = cudaGetLastError();
+  if (cudaFree(sfgdDevice) != cudaSuccess || launch != cudaSuccess)
+    return false;
+  if (regularNvdb && ranges != DensityRanges::Unavailable) {
+    const bool local = nvdbBinsAligned(*regularNvdb, m_objectBounds);
+    // Reduce once for all consumers (physical density, TF, iso). Publish
+    // the union alongside safe bins or in their place for an unsafe map.
+    try {
+      const box1 whole = thrust::reduce(thrust::device,
+          m_valueRanges,
+          m_valueRanges + numMCs,
+          box1{},
+          UnionValueRanges{});
+      if (cudaMemcpy(m_valueRanges + (local ? numMCs : 0),
+              &whole,
+              sizeof(whole),
+              cudaMemcpyHostToDevice)
+          != cudaSuccess)
+        return false;
+      if (local)
+        ranges = DensityRanges::LocalNvdb;
+      else
+        m_dims = ivec3(1);
+      m_densityMax = std::max(0.f, whole.upper);
+    } catch (const std::exception &) {
+      return false;
+    }
+  }
+  m_densityRanges = ranges;
+  return ranges != DensityRanges::Unavailable;
+}
+
+bool UniformGrid::densityBounds(float &maximum, bool &local)
+{
+  if (!m_valueRanges || m_densityRanges == DensityRanges::Unavailable)
+    return false;
+  if (m_densityMax < 0.f) {
+    try {
+      m_densityMax = thrust::transform_reduce(
+          thrust::device,
+          m_valueRanges,
+          m_valueRanges + numCells(),
+          [] __device__(const box1 &b) -> float {
+            // Empty cells have upper=-inf. Reject NaN or unbounded maxima.
+            return isnan(b.upper) ? std::numeric_limits<float>::infinity()
+                                  : fmaxf(0.f, b.upper);
+          },
+          0.f,
+          thrust::maximum<float>());
+    } catch (const std::exception &) {
+      return false;
+    }
+  }
+  maximum = m_densityMax;
+  local = m_densityRanges == DensityRanges::Local || hasLocalNvdbRanges();
+  return std::isfinite(maximum);
 }
 
 void UniformGrid::cleanup()
 {
   cudaFree(m_valueRanges);
-  cudaFree(m_opacityBounds);
 
   m_valueRanges = nullptr;
-  m_opacityBounds = nullptr;
+  m_densityRanges = DensityRanges::Unavailable;
+  m_densityMax = -1.f;
 }
 
 UniformGridData UniformGrid::gpuData() const
@@ -248,22 +424,27 @@ UniformGridData UniformGrid::gpuData() const
   grid.dims = m_dims;
   grid.objectBounds = m_objectBounds;
   grid.valueRanges = m_valueRanges;
-  grid.opacityBounds = m_opacityBounds;
+  grid.nvdbUnionCell = hasLocalNvdbRanges() ? numCells() : 0;
+  if (grid.nvdbUnionCell)
+    grid.nvdbFastRayLimit = nvdbFastRayLimit(grid);
   return grid;
 }
 
-void UniformGrid::computeOpacityBounds(
-    CUstream stream, cudaTextureObject_t cm, size_t cmSize, box1 cmRange)
+void UniformGrid::computeOpacityBounds(CUstream stream,
+    float2 *opacityBounds,
+    cudaTextureObject_t cm,
+    size_t cmSize,
+    box1 cmRange) const
 {
-  size_t n = numCells();
+  const size_t n = numRanges();
   // Empty grid (field never initialized it): a zero-sized launch is an
   // invalid configuration whose error would be picked up by the next
   // unrelated CUDA call.
-  if (n == 0 || !m_opacityBounds || !m_valueRanges)
+  if (n == 0 || !opacityBounds || !m_valueRanges)
     return;
   size_t numThreads = 1024;
   computeOpacityBoundsGPU<<<iDivUp(n, numThreads), numThreads, 0, stream>>>(
-      m_opacityBounds, m_valueRanges, cm, n, cmSize, cmRange);
+      opacityBounds, m_valueRanges, cm, n, cmSize, cmRange);
 }
 
 } // namespace visrtx

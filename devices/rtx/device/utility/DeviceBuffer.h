@@ -33,6 +33,7 @@
 
 #include "MemoryAllocation.h"
 // std
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -50,10 +51,20 @@ struct DeviceBuffer
   template <typename T>
   void upload(const std::vector<T> &v);
 
+  // Caller orders previous readers and retains src through stream completion.
+  template <typename T>
+  cudaError_t enqueueUpload(const T *src,
+      size_t numElements,
+      cudaStream_t stream,
+      size_t byteOffsetStart = 0);
+
   template <typename T>
   void download(T *dst, size_t numElements = 1, size_t byteOffsetStart = 0);
 
-  HostMemoryAllocation hostCopy() const { return m_mem; }
+  HostMemoryAllocation hostCopy() const
+  {
+    return m_mem;
+  }
 
   template <typename T>
   T *ptrAs() const;
@@ -62,6 +73,9 @@ struct DeviceBuffer
 
   void reset();
   void reserve(size_t bytes);
+  // Grows storage to at least `bytes` and consumes the CUDA error the attempt
+  // leaves pending. On failure the buffer is empty, so a retry allocates.
+  cudaError_t tryReserve(size_t bytes);
 
   operator bool() const;
 
@@ -101,6 +115,30 @@ template <typename T>
 inline void DeviceBuffer::upload(const std::vector<T> &v)
 {
   upload(v.data(), v.size());
+}
+
+template <typename T>
+inline cudaError_t DeviceBuffer::enqueueUpload(const T *src,
+    size_t numElements,
+    cudaStream_t stream,
+    size_t byteOffsetStart)
+{
+  static_assert(std::is_trivially_copyable<T>::value);
+  if (numElements == 0)
+    return cudaSuccess;
+  if (!src
+      || numElements
+          > (std::numeric_limits<size_t>::max() - byteOffsetStart) / sizeof(T))
+    return cudaErrorInvalidValue;
+  const auto copyBytes = bytesof<T>(numElements);
+  const auto error = tryReserve(copyBytes + byteOffsetStart);
+  if (error != cudaSuccess)
+    return error;
+  return cudaMemcpyAsync(static_cast<uint8_t *>(ptr()) + byteOffsetStart,
+      src,
+      copyBytes,
+      cudaMemcpyHostToDevice,
+      stream);
 }
 
 template <typename T>
@@ -148,6 +186,23 @@ inline void DeviceBuffer::reserve(size_t numBytes)
 {
   if (numBytes > bytes())
     alloc(numBytes);
+}
+
+inline cudaError_t DeviceBuffer::tryReserve(size_t numBytes)
+{
+  if (!ptr())
+    reset(); // reserve()/upload() failures retain capacity without storage.
+  if (numBytes <= bytes())
+    return cudaSuccess;
+  alloc(numBytes);
+  // Consume the runtime error even when missing storage identifies the
+  // failure. Otherwise the next successful CUDA call inherits it.
+  auto error = cudaGetLastError();
+  if (error == cudaSuccess && !ptr())
+    error = cudaErrorMemoryAllocation;
+  if (error != cudaSuccess)
+    reset();
+  return error;
 }
 
 inline DeviceBuffer::operator bool() const

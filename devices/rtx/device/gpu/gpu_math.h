@@ -139,18 +139,70 @@ struct SurfaceHit
   vec3 tV;
   bool isFrontFace : 1;
   bool foundHit : 1;
+  // Set only on real mesh hits without authored tangents.
+  bool deriveTangentFrame : 1;
+  // Unit direction from the hitpoint back toward the ray origin, so materials
+  // can keep their shading normal valid for the viewer (adjustNormalForView.h).
+  vec3 V;
 
   const InstanceSurfaceGPUData *instance{nullptr};
   const GeometryGPUData *geometry{nullptr};
   const MaterialGPUData *material{nullptr};
 
-  VISRTX_DEVICE SurfaceHit() : isFrontFace(false), foundHit(false) {}
+  // Analytic area-light proxy hit (ADR 0009). ~0u for every ordinary surface
+  // hit; otherwise the index into WorldGPUData::lightProxies.
+  //
+  // A proxy hit sets foundHit and t but leaves instance/geometry/material NULL,
+  // because a proxy has none of them. ANY consumer of a SurfaceHit must test
+  // isLightProxy() before dereferencing those pointers -- a null material
+  // reaching a shading call is a device crash, not a wrong pixel.
+  uint32_t lightProxyIndex{~0u};
+  vec2 lightProxyUv{0.0f};
+
+  VISRTX_DEVICE bool isLightProxy() const;
+
+  VISRTX_DEVICE SurfaceHit()
+      : isFrontFace(false), foundHit(false), deriveTangentFrame(false)
+  {}
+};
+
+// Inlined definitions ////////////////////////////////////////////////////////
+
+VISRTX_DEVICE bool SurfaceHit::isLightProxy() const
+{
+  return lightProxyIndex != ~0u;
+}
+
+// One position proposal on a clipped world-distance interval. Weight is
+// camera transmittance * scattering coefficient / position PDF. The renderer
+// completes the estimator with light sampling, HG phase and shadow visibility.
+struct VolumeScatterSample
+{
+  float t{0.f};
+  float anisotropy{0.f};
+  vec3 weight{0.f};
+};
+
+// Per-segment field callable inputs/outputs. Only a camera radiance pass
+// requests a position proposal; shadow marches cannot create connections.
+struct VolumeMarch
+{
+  float opacity;
+  float invSamplingRate;
+  vec3 *albedo{nullptr};
+  vec3 *normal{nullptr};
+  VolumeScatterSample *scatter{nullptr};
+  // In/out throughput on HDR volume-source paths. Coverage can round to one
+  // while a bright source still contributes appreciable radiance.
+  float *transmittance{nullptr};
+  glm::dvec3 *emission{nullptr}; // Additive radiance only; null on shadow paths.
 };
 
 struct VolumeHit
 {
   const VolumeGPUData *volume{nullptr};
   const InstanceVolumeGPUData *instance{nullptr};
+  uint32_t domainIndex;
   Ray localRay;
 
   bool foundHit;

@@ -35,9 +35,12 @@
 #include "array/Array2D.h"
 #include "gpu/gpu_objects.h"
 #include "utility/CudaImageTexture.h"
+#ifdef USE_MDL
+#include "libmdl/TimeStamp.h"
+#endif
 // optix
-#include <helium/utility/TimeStamp.h>
 #include <optix.h>
+#include <optional>
 // std
 #include <vector>
 // anari
@@ -49,6 +52,11 @@ struct HitgroupFunctionNames
 {
   std::string closestHit{"__closesthit__"};
   std::string anyHit;
+  // Closest-hit for analytic area-light proxies (ADR 0009). A proxy carries no
+  // Surface/Material/Geometry, so it needs a program that does not dereference
+  // them. Empty means "reuse closestHit", which is correct for ray types that
+  // never set a proxy visibility bit and therefore never reach one.
+  std::string lightProxyClosestHit;
 };
 
 struct Renderer : public Object
@@ -82,6 +90,9 @@ struct Renderer : public Object
       std::string_view subtype, DeviceGlobalState *d);
 
  protected:
+  std::optional<FogGPUData> parseFogParameters();
+  FogGPUData m_fog{};
+
   vec4 m_bgColor{0.f, 0.f, 0.f, 1.f};
   int m_spp{1};
   vec3 m_ambientColor{1.f};
@@ -95,7 +106,8 @@ struct Renderer : public Object
   FireflyFilterMode m_fireflyFilterMode{FireflyFilterMode::TONEMAP};
   float m_fireflyFilterSigma{8.f}; // CLAMP mode: k in cap = mean + k*stddev
   int m_fireflyFilterWarmup{4}; // CLAMP mode: samples before the Welford cap
-  int m_fireflyFilterTrim{4}; // TRIM mode: brightest samples tracked/tested (ESD bound)
+  int m_fireflyFilterTrim{
+      4}; // TRIM mode: brightest samples tracked/tested (ESD bound)
   int m_sampleLimit{0};
   bool m_cullTriangleBF{false};
   bool m_premultiplyBackground{false};
@@ -121,6 +133,7 @@ struct Renderer : public Object
   DeviceBuffer m_hitgroupRecordsBuffer;
   DeviceBuffer m_materialRecordsBuffer;
   OptixShaderBindingTable m_sbt{};
+  uint32_t m_mdlVolumeCallableBaseIndex{~0u};
 
  private:
   void initOptixPipeline();
@@ -131,12 +144,24 @@ struct Renderer : public Object
   void releasePipeline();
   void cleanup();
 
+  // Fog parameter parsing. nullopt disables fog for the committed state.
+  void reportInvalidFog(const char *name);
+  bool hasValidFogType(const char *name, ANARIDataType type);
+  std::optional<FogMode> parseFogMode();
+  std::optional<FogDistanceMetric> parseFogDistanceMetric();
+  std::optional<FogColorSource> parseFogColorSource();
+  std::optional<vec3> parseFogColor();
+  bool parseFogLinearRange(FogGPUData &fog);
+  bool parseFogDensity(FogGPUData &fog);
+
   HitgroupFunctionNames m_defaultHitgroupNames;
   std::string m_defaultMissName{"__miss__"};
   float m_defaultAmbientRadiance{0.f};
 
 #ifdef USE_MDL
-  helium::TimeStamp m_lastMDLMaterialLibraryUpdateCheck{};
+  libmdl::TimeStamp m_mdlPipelineVersion{};
+  // A null pipeline is retryable unless a live module failed at this version.
+  std::optional<libmdl::TimeStamp> m_failedMdlModuleVersion;
 #endif // defined(USE_MDL)
 };
 

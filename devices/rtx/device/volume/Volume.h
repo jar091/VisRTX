@@ -44,12 +44,20 @@ struct Volume : public RegisteredObject<VolumeGPUData>
   void markFinalized() override;
 
   bool isVisible() const;
+  // Full object-space bounds of a valid volume.
+  box3 bounds() const;
+  // Whether this volume is a candidate for direct light sampling.
+  virtual bool isVolumeEmitter() const;
 
   OptixBuildInput buildInput() const;
 
   static Volume *createInstance(std::string_view subtype, DeviceGlobalState *d);
 
  protected:
+  // PCG's shortest optical flight is -log(1 - 2^-24) >= 2^-24.
+  // At or below this physical rate the step stays normal even with GPU FTZ.
+  static constexpr float MAX_TRACKABLE_EXTINCTION = 0x1p102f;
+
   VolumeGPUData gpuData() const override;
 
  private:

@@ -74,17 +74,26 @@ struct Group : public Object
   DeviceObjectIndex firstHDRI() const;
   const std::vector<Light *> &lights() const;
 
+  const std::vector<Volume *> &volumes() const;
+
   // Triangle surfaces, the Stage 1 candidates for Geometry Light synthesis.
   const std::vector<Surface *> &surfacesTriangle() const;
-  // Custom-primitive surfaces (spheres, cylinders, cones, …); the area-samplable
-  // ones (Stage 1.5: Sphere) are also Geometry Light candidates.
+  // Custom-primitive surfaces (spheres, cylinders, cones, …); the
+  // area-samplable ones (Stage 1.5: Sphere) are also Geometry Light candidates.
   const std::vector<Surface *> &surfacesUser() const;
 
-  void rebuildSurfaceBVHs();
-  void rebuildVolumeBVH();
+  // For a caller with no build step's result in hand: one publishing bounds
+  // or a frame. It walks every surface.
+  bool preparationFailed() const;
+  // Each returns false when this group's BVHs of that kind cannot be used: a
+  // surface's geometry failed preparation, or a build failed now or in the
+  // last attempt.
+  bool rebuildSurfaceBVHs();
+  bool rebuildVolumeBVH();
   void rebuildLights();
 
  private:
+  bool geometryPreparationFailed() const;
   void partitionValidGeometriesByType();
   void partitionValidVolumes();
   void partitionValidLights();
@@ -120,6 +129,9 @@ struct Group : public Object
   DeviceObjectIndex m_firstHDRI{-1};
 
   // BVH //
+
+  bool m_surfaceBuildFailed{false};
+  bool m_volumeBuildFailed{false};
 
   struct ObjectUpdates
   {
